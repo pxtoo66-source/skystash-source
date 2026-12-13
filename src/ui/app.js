@@ -612,8 +612,21 @@ function renderTransfers() {
   );
 }
 
+// An update found at startup: cover the window with a progress bar until the
+// app restarts itself into the new version.
+function showUpdate(u) {
+  if (u.state === 'none') { $('update').hidden = true; return; }
+  const pct = Math.max(0, Math.min(100, u.percent | 0));
+  $('update-title').textContent = u.version ? `Updating to SkyStash ${u.version}` : 'Updating SkyStash';
+  $('update-text').textContent = u.state === 'installing' ? 'Installing. The app will reopen by itself.' : `Downloading… ${pct}%`;
+  $('update-fill').style.width = pct + '%';
+  $('update').hidden = false;
+}
+
 window.api.on((channel, payload) => {
-  if (channel === 'transfer') {
+  if (channel === 'update') {
+    showUpdate(payload);
+  } else if (channel === 'transfer') {
     transfers.set(payload.tid, payload);
     renderTransfers();
   } else if (channel === 'changed') {

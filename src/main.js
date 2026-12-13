@@ -340,28 +340,41 @@ function createWindow() {
   win.webContents.on('will-navigate', (e) => e.preventDefault());
 }
 
-// Look for a newer release (see "publish" in package.json). It downloads in
-// the background; when ready the user can restart now, or it installs the
-// next time the app is closed. Only an installed copy updates, and any
-// failure (offline, no release yet) is ignored.
+// Look for a newer release (see "publish" in package.json) when the app
+// starts. If there is one, the window shows a progress bar while it downloads,
+// then the app installs it silently and reopens: nothing to click. Only an
+// installed copy updates, and any failure (offline, no release yet) just lets
+// the app carry on as it is.
 function checkForUpdates() {
-  if (!app.isPackaged) return;
+  if (!app.isPackaged) {
+    // Development only: SKYSTASH_FAKE_UPDATE=1 plays the progress bar without updating.
+    if (process.env.SKYSTASH_FAKE_UPDATE) {
+      let percent = 0;
+      const t = setInterval(() => {
+        percent += 4;
+        if (percent < 100) return emit('update', { state: 'downloading', version: '9.9.9', percent });
+        clearInterval(t);
+        emit('update', { state: 'installing', version: '9.9.9', percent: 100 });
+        setTimeout(() => emit('update', { state: 'none' }), 2500);
+      }, 200);
+    }
+    return;
+  }
   try {
     const { autoUpdater } = require('electron-updater');
-    autoUpdater.on('error', () => {});
-    autoUpdater.on('update-downloaded', async (info) => {
-      if (!win || win.isDestroyed()) return;
-      const res = await dialog.showMessageBox(win, {
-        type: 'info',
-        title: 'SkyStash update',
-        message: `SkyStash ${info.version} is ready to install.`,
-        detail: 'Restart now to update, or it will install the next time you close the app. Restarting stops any transfer in progress.',
-        buttons: ['Restart now', 'Later'],
-        defaultId: 0,
-        cancelId: 1,
-      });
-      // Silent install, then reopen the app: no installer wizard.
-      if (res.response === 0) autoUpdater.quitAndInstall(true, true);
+    let version = '';
+    autoUpdater.on('error', () => emit('update', { state: 'none' }));
+    autoUpdater.on('update-available', (info) => {
+      version = info.version;
+      emit('update', { state: 'downloading', version, percent: 0 });
+    });
+    autoUpdater.on('download-progress', (p) => {
+      emit('update', { state: 'downloading', version, percent: Math.floor(p.percent) });
+    });
+    autoUpdater.on('update-downloaded', (info) => {
+      emit('update', { state: 'installing', version: info.version, percent: 100 });
+      // Silent install, then reopen the app. The short wait lets the bar reach the end.
+      setTimeout(() => autoUpdater.quitAndInstall(true, true), 900);
     });
     autoUpdater.checkForUpdates().catch(() => {});
   } catch { /* updater unavailable: carry on without it */ }
@@ -373,7 +386,8 @@ app.whenReady().then(() => {
   drive = new TelegramDrive({ vault, emit });
   registerIpc();
   createWindow();
-  checkForUpdates();
+  // Wait for the page, so it is there to show the progress bar.
+  win.webContents.once('did-finish-load', checkForUpdates);
 });
 
 app.on('window-all-closed', async () => {

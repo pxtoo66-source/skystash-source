@@ -264,6 +264,24 @@ body.compact .card {
 /* ---------- modal + toast ---------- */
 .modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); display: grid; place-items: center; padding: 24px; z-index: 10; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+/* Shown over everything while an update downloads at startup. */
+.update {
+  position: fixed; inset: 0; z-index: 50;
+  background: var(--panel);
+  display: grid; place-items: center; padding: 30px;
+}
+.update-box { width: min(320px, 100%); text-align: center; }
+.update-box h2 { margin: 16px 0 6px; }
+.update-bar {
+  height: 8px; margin-top: 18px;
+  background: var(--line); border-radius: 99px; overflow: hidden;
+}
+#update-fill {
+  height: 100%; width: 0;
+  background: var(--accent); border-radius: 99px;
+  transition: width .3s ease;
+}
+
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
   background: var(--raised); color: var(--text); border: 1px solid var(--line);
