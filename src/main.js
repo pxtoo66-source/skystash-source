@@ -283,13 +283,43 @@ function registerIpc() {
   });
 }
 
+// The lock and sign-in screens get a small fixed window; the drive gets the
+// big resizable one. The page says which it is showing ('window:mode').
+const SMALL = { width: 420, height: 540 };
+const BIG = { width: 1120, height: 720, minWidth: 760, minHeight: 520 };
+let windowMode = 'small';
+let bigSize = null; // the size the user last gave the big window
+
+function setWindowMode(mode) {
+  if (!win || win.isDestroyed() || mode === windowMode) return;
+  if (mode !== 'small' && mode !== 'big') return;
+  windowMode = mode;
+  win.setResizable(true); // a fixed window ignores setSize on Windows
+  if (mode === 'big') {
+    const [w, h] = bigSize || [BIG.width, BIG.height];
+    win.setSize(w, h);
+    win.setMinimumSize(BIG.minWidth, BIG.minHeight);
+    win.setMaximizable(true);
+  } else {
+    if (win.isFullScreen()) win.setFullScreen(false);
+    if (win.isMaximized()) win.unmaximize();
+    else bigSize = win.getSize();
+    win.setMinimumSize(SMALL.width, SMALL.height);
+    win.setSize(SMALL.width, SMALL.height);
+    win.setMaximizable(false);
+    win.setResizable(false);
+  }
+  win.center();
+}
+
 function createWindow() {
+  windowMode = 'small';
   win = new BrowserWindow({
-    width: 1120,
-    height: 720,
-    minWidth: 760,
-    minHeight: 520,
-    backgroundColor: '#0b0b0e',
+    width: SMALL.width,
+    height: SMALL.height,
+    resizable: false,
+    maximizable: false,
+    backgroundColor: '#121216',
     autoHideMenuBar: true,
     title: `SkyStash ${app.getVersion()}`,
     icon: path.join(__dirname, 'icon.png'),
@@ -338,6 +368,7 @@ function checkForUpdates() {
 }
 
 app.whenReady().then(() => {
+  ipcMain.handle('window:mode', (_e, mode) => setWindowMode(mode));
   vault = new Vault(path.join(app.getPath('userData'), 'vault.json'));
   drive = new TelegramDrive({ vault, emit });
   registerIpc();

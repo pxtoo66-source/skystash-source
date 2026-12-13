@@ -9,6 +9,7 @@ const CHANNELS = [
   'drive:deleteFiles', 'drive:updateFile', 'drive:thumb',
   'upload:pick', 'upload:paths', 'transfer:cancel',
   'download:files', 'download:folder',
+  'window:mode',
 ];
 
 contextBridge.exposeInMainWorld('api', {

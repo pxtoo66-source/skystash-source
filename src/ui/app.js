@@ -309,6 +309,9 @@ function setState(s) {
   const inDrive = s.stage === 'drive';
   $('auth').hidden = inDrive;
   $('drive').hidden = !inDrive;
+  // Small window for the lock and sign-in screens, big one for the files.
+  document.body.classList.toggle('compact', !inDrive);
+  call('window:mode', inDrive ? 'big' : 'small');
   if (inDrive) {
     acct.me = s.me || null;
     $('account-name').textContent = acct.me ? acct.me.name : 'Settings';

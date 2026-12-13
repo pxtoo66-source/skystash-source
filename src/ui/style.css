@@ -80,6 +80,22 @@ label input, label select { margin-top: 5px; }
   padding: 26px;
   box-shadow: 0 18px 50px rgba(0, 0, 0, .5);
 }
+/* Small window (lock and sign-in): the card is the whole window. */
+body.compact { background: var(--panel); }
+body.compact .auth { padding: 0; place-items: stretch; overflow-y: auto; }
+body.compact .card {
+  width: 100%;
+  min-height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 28px 34px;
+}
 #auth-form button.primary { width: 100%; margin-top: 16px; padding: 10px; }
 .foot { margin-top: 12px; text-align: center; }
 
