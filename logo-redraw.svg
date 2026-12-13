@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="40" y1="0" x2="380" y2="0">
+      <stop offset="0" stop-color="#6a1fd8"/>
+      <stop offset="0.4" stop-color="#c43aa6"/>
+      <stop offset="0.72" stop-color="#f4813f"/>
+      <stop offset="1" stop-color="#ffc23c"/>
+    </linearGradient>
+    <!-- leaves a small gap where the arrow passes over the loop -->
+    <mask id="under" maskUnits="userSpaceOnUse" x="0" y="0" width="432" height="349">
+      <rect width="432" height="349" fill="#fff"/>
+      <path d="M320 123 L185 251" stroke="#000" stroke-width="46" stroke-linecap="butt"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#16141f"/>
+  <g transform="translate(47 66)" fill="none" stroke="url(#g)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round">
+    <!-- cloud top -->
+    <path d="M112 160 C112 118 150 92 192 96 C224 99 244 116 250 138"/>
+    <!-- lower strand: left loop top, through the centre, around the right loop -->
+    <path mask="url(#under)" d="M108 165 C150 165 180 195 215 228 C245 258 270 296 310 296 C345 296 366 268 362 238 C358 210 342 192 318 188"/>
+    <!-- arrow strand: shaft, then around the left loop -->
+    <path d="M320 123 L185 251 C160 275 135 298 100 298 C62 298 40 268 40 235 C40 195 70 165 108 165"/>
+    <!-- arrow head -->
+    <path d="M378 68 L352 156 L288 90 Z" fill="url(#g)" stroke-width="10"/>
+  </g>
+</svg>

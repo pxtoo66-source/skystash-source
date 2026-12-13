@@ -1,0 +1,1058 @@
+// Telegram storage layer. Signs in as the user (phone number + code, no bot)
+// and keeps every file as a document in a private channel only they can see.
+//
+// The channel itself is the database: each file message carries a small JSON
+// caption {"td":1,"p":"/folder","n":"name.ext"}, and each folder is a text
+// message {"td":1,"d":"/folder"}. Nothing else is needed to rebuild the drive
+// on another device.
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const bigInt = require('big-integer');
+const { TelegramClient, Api } = require('telegram');
+const { StringSession } = require('telegram/sessions');
+const { CustomFile } = require('telegram/client/uploads');
+
+const CHANNEL_TITLE = 'SkyStash Storage';
+// The app's first name. A channel still carrying it is found and renamed.
+const OLD_CHANNEL_TITLE = 'TeleDrive Storage';
+const CHANNEL_ABOUT = 'Files stored by SkyStash. Do not delete this channel.';
+const CHANNEL_PHOTO = path.join(__dirname, 'channel.jpg');
+
+const FRIENDLY = {
+  PHONE_NUMBER_INVALID: 'That phone number is not valid. Include the country code, e.g. +1 555 123 4567.',
+  PHONE_CODE_INVALID: 'That code is not correct. Try again.',
+  PHONE_CODE_EXPIRED: 'That code has expired. Start again to get a new one.',
+  PHONE_CODE_EMPTY: 'Enter the code Telegram sent you.',
+  PASSWORD_HASH_INVALID: 'That two-step verification password is not correct.',
+  PHONE_NUMBER_BANNED: 'This phone number is banned from Telegram.',
+  PHONE_NUMBER_FLOOD: 'Too many attempts with this number. Try again later.',
+  API_ID_INVALID: 'The Telegram API keys are not valid.',
+  AUTH_KEY_UNREGISTERED: 'This session was signed out. Sign in again.',
+  CHANNEL_PRIVATE: 'The storage channel is missing in Telegram. Press Refresh to create a new one.',
+};
+
+// True when Telegram says the storage channel no longer exists for us.
+function channelGone(err) {
+  const code = (err && (err.errorMessage || err.message)) || '';
+  return /CHANNEL_PRIVATE|CHANNEL_INVALID|CHAT_ID_INVALID/.test(code);
+}
+
+function friendly(err) {
+  const code = err && (err.errorMessage || err.message || String(err));
+  if (FRIENDLY[code]) return FRIENDLY[code];
+  if (err && err.seconds) return `Telegram asks you to wait ${err.seconds} seconds before trying again.`;
+  return code || 'Something went wrong.';
+}
+
+const MEDIA_EXT = /\.(jpe?g|png|gif|webp|bmp|heic|tiff?|mp4|m4v|mov|mkv|avi|webm|wmv)$/i;
+
+// The real (downloadable) preview sizes Telegram keeps for a document.
+function realThumbs(doc) {
+  return (doc.thumbs || []).filter((t) => t.className === 'PhotoSize' || t.className === 'PhotoSizeProgressive');
+}
+
+// Makes a small JPEG preview of a local picture or video, the same one
+// Windows Explorer shows. Returns a temp file path, or null.
+async function makeThumb(src) {
+  if (!MEDIA_EXT.test(src)) return null;
+  try {
+    const { nativeImage } = require('electron');
+    const img = await nativeImage.createThumbnailFromPath(src, { width: 320, height: 320 });
+    if (img.isEmpty()) return null;
+    const out = path.join(os.tmpdir(), `td-thumb-${process.pid}-${Date.now()}.jpg`);
+    fs.writeFileSync(out, img.toJPEG(80));
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+const PART_SIZE = 512 * 1024;
+// Telegram refuses a single file over 2 GB (4 GB for Premium). Anything larger
+// is uploaded as several pieces under one group and joined back on download.
+// 1900 MB is a whole number of 512 KB chunks (3800) and stays under the limit.
+const PART_LIMIT = Number(process.env.TD_PART_LIMIT) || 1900 * 1024 * 1024;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('TIMEOUT')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// True when Telegram itself said no (bad request, signed out, forbidden), as
+// opposed to a dropped connection, a timeout or a "slow down" that will pass.
+function isRefusal(err) {
+  if (err && /AUTH_KEY_UNREGISTERED|CANCELLED|INTERRUPTED/.test(err.message || '')) return true;
+  if (!err || !err.errorMessage) return false;
+  if (err.seconds) return false;
+  return [400, 401, 403, 406].includes(err.code);
+}
+
+function normFolder(p) {
+  const parts = String(p || '/').split('/').map((s) => s.trim()).filter(Boolean);
+  return '/' + parts.join('/');
+}
+
+function joinFolder(parent, name) {
+  return normFolder(parent + '/' + name);
+}
+
+function isInside(folder, candidate) {
+  return candidate === folder || candidate.startsWith(folder === '/' ? '/' : folder + '/');
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+class TelegramDrive {
+  constructor({ vault, emit }) {
+    this.vault = vault;
+    this.emit = emit;
+    this.client = null;
+    this.peer = null;
+    this.items = new Map(); // message id -> entry
+    this.pending = null; // login prompt waiting for the user
+    this.queue = [];
+    this.running = false;
+    this.nextTransfer = 1;
+  }
+
+  // ---------- connection ----------
+
+  async _makeClient() {
+    const apiId = Number(this.vault.get('apiId'));
+    const apiHash = this.vault.get('apiHash');
+    const session = new StringSession(this.vault.get('session') || '');
+    const client = new TelegramClient(session, apiId, apiHash, {
+      connectionRetries: 5,
+      deviceModel: 'SkyStash Desktop',
+      appVersion: '0.1.0',
+    });
+    client.setLogLevel('error');
+    client.setParseMode(undefined); // captions are JSON, never markdown
+    this.client = client;
+    return client;
+  }
+
+  // True when a saved session is still valid.
+  async resume() {
+    if (!this.vault.get('session')) return false;
+    const client = await this._makeClient();
+    const id = this.vault.get('channelId');
+    const hash = this.vault.get('channelHash');
+    this._connect = async () => {
+      await client.connect();
+      if (!(await client.checkAuthorization())) throw new Error('AUTH_KEY_UNREGISTERED');
+      await this._openChannel();
+      this.restoreUploads();
+    };
+    if (id && hash) {
+      // Fast start: show the file list saved last time right away and let
+      // the connection come up in the background. Every Telegram call waits
+      // for it through _up().
+      this.peer = new Api.InputPeerChannel({ channelId: bigInt(id), accessHash: bigInt(hash) });
+      const saved = this.vault.get('index');
+      if (Array.isArray(saved)) this.items = new Map(saved.map((e) => [e.id, e]));
+      this.ready = this._connect();
+      this.ready.catch(() => {});
+      return true;
+    }
+    await this._up();
+    return true;
+  }
+
+  // Waits for the background connection; retries it if the last try failed.
+  async _up() {
+    if (!this._connect) return;
+    if (!this.ready) this.ready = this._connect();
+    const attempt = this.ready;
+    try {
+      await attempt;
+    } catch (err) {
+      if (this.ready === attempt) this.ready = null;
+      throw err;
+    }
+  }
+
+  // Saves the file list (encrypted, in the vault) for the next fast start.
+  persist() {
+    clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      if (this.vault.unlocked && this.peer) this.vault.set({ index: [...this.items.values()] });
+    }, 800);
+  }
+
+  async disconnect() {
+    this._cancelLogin();
+    clearTimeout(this.persistTimer);
+    this._connect = null;
+    this.ready = null;
+    this.uploadsRestored = false;
+    const client = this.client;
+    this.client = null;
+    this.peer = null;
+    this.items.clear();
+    this.thumbs = null;
+    this.thumbChain = null;
+    if (client) {
+      try {
+        await client.destroy();
+      } catch {}
+    }
+  }
+
+  // ---------- login ----------
+
+  _ask(kind) {
+    this.pending = deferred();
+    this.pending.promise.catch(() => {});
+    this.emit('login', { step: kind });
+    return this.pending.promise;
+  }
+
+  _cancelLogin() {
+    if (this.pending) {
+      this.pending.reject(new Error('cancelled'));
+      this.pending = null;
+    }
+  }
+
+  provide(value) {
+    if (!this.pending) return;
+    const p = this.pending;
+    this.pending = null;
+    p.resolve(String(value).trim());
+  }
+
+  // Starts the phone -> code -> (two-step password) conversation. Progress is
+  // reported through 'login' events; the renderer answers with provide().
+  async login(phone) {
+    await this.disconnect();
+    const client = await this._makeClient();
+    let firstPhone = phone;
+    let fatal = null;
+    let cancelled = false;
+    // A cancelled attempt must not tear down the attempt that replaced it.
+    const stop = async () => {
+      if (this.client === client) await this.disconnect();
+    };
+    try {
+      await client.start({
+        phoneNumber: async () => {
+          if (firstPhone) {
+            const p = firstPhone;
+            firstPhone = null;
+            return p;
+          }
+          return this._ask('phone');
+        },
+        phoneCode: async () => this._ask('code'),
+        password: async () => this._ask('password'),
+        onError: async (err) => {
+          if (this.client !== client || (err && err.message === 'cancelled')) {
+            cancelled = true;
+            return true;
+          }
+          const code = err && err.errorMessage;
+          if (err && err.seconds || code === 'API_ID_INVALID' || code === 'PHONE_NUMBER_BANNED') {
+            fatal = err;
+            return true;
+          }
+          this.emit('login', { error: friendly(err) });
+          return false;
+        },
+      });
+    } catch (err) {
+      await stop();
+      if (cancelled || this.client !== client && !fatal) return { ok: false };
+      return { ok: false, error: friendly(fatal || err) };
+    }
+    if (this.client !== client) return { ok: false };
+    if (fatal || !(await client.checkAuthorization())) {
+      await stop();
+      return { ok: false, error: friendly(fatal || new Error('Sign-in did not complete.')) };
+    }
+    this.vault.set({ session: client.session.save() });
+    await this._openChannel();
+    return { ok: true };
+  }
+
+  async logout() {
+    if (this.client) {
+      try {
+        await this.client.invoke(new Api.auth.LogOut());
+      } catch {}
+    }
+    this.vault.set({ session: '', channelId: '', channelHash: '', channelPhoto: '', me: null, index: null, uploads: null });
+    await this.disconnect();
+  }
+
+  async me() {
+    const saved = this.vault.get('me');
+    if (saved) return saved;
+    await this._up();
+    const u = await this.client.getMe();
+    const me = {
+      name: [u.firstName, u.lastName].filter(Boolean).join(' ') || u.username || 'You',
+      phone: u.phone ? '+' + u.phone : '',
+    };
+    this.vault.set({ me });
+    return me;
+  }
+
+  // ---------- storage channel ----------
+
+  async _openChannel() {
+    const client = this.client;
+    let id = this.vault.get('channelId');
+    let hash = this.vault.get('channelHash');
+
+    if (id && hash) {
+      const peer = new Api.InputPeerChannel({ channelId: bigInt(id), accessHash: bigInt(hash) });
+      try {
+        const res = await client.invoke(new Api.channels.GetChannels({ id: [peer] }));
+        const chat = res.chats[0];
+        // A deleted channel can come back as a "forbidden" stub instead of an error.
+        if (!chat || chat.className !== 'Channel' || chat.left) throw new Error('CHANNEL_PRIVATE');
+        this.peer = peer;
+        if (chat.title === OLD_CHANNEL_TITLE) this._renameChannel();
+        this._brandChannel();
+        return;
+      } catch (err) {
+        if (!channelGone(err)) throw err; // e.g. offline: keep the saved channel
+        id = hash = '';
+      }
+    }
+
+    // A channel made earlier, e.g. on another device.
+    let oldName = false;
+    for await (const d of client.iterDialogs({})) {
+      const e = d.entity;
+      if (d.isChannel && e && e.creator && (e.title === CHANNEL_TITLE || e.title === OLD_CHANNEL_TITLE) && e.accessHash) {
+        oldName = e.title === OLD_CHANNEL_TITLE;
+        id = e.id.toString();
+        hash = e.accessHash.toString();
+        break;
+      }
+    }
+
+    if (!id) {
+      const res = await client.invoke(
+        new Api.channels.CreateChannel({ title: CHANNEL_TITLE, about: CHANNEL_ABOUT, broadcast: true })
+      );
+      const chat = res.chats[0];
+      id = chat.id.toString();
+      hash = chat.accessHash.toString();
+    }
+
+    this.vault.set({ channelId: id, channelHash: hash });
+    this.peer = new Api.InputPeerChannel({ channelId: bigInt(id), accessHash: bigInt(hash) });
+    if (oldName) this._renameChannel();
+    this._brandChannel(); // not awaited: the drive works without it
+  }
+
+  // The storage channel was deleted in Telegram while we were using it:
+  // start a fresh one so the app keeps working.
+  async recover() {
+    this.vault.set({ channelId: '', channelHash: '', channelPhoto: '' });
+    this.peer = null;
+    this.items.clear();
+    this.thumbs = null;
+    await this._openChannel();
+    this.persist();
+    this.emit('changed', this.snapshot());
+    this.emit('notice', 'Your storage channel was deleted in Telegram, so a new empty one was created.');
+  }
+
+  // Brings a channel made under the app's first name up to the current one.
+  async _renameChannel() {
+    try {
+      const channel = new Api.InputChannel({ channelId: this.peer.channelId, accessHash: this.peer.accessHash });
+      await this.client.invoke(new Api.channels.EditTitle({ channel, title: CHANNEL_TITLE }));
+      await this.client.invoke(new Api.messages.EditChatAbout({ peer: this.peer, about: CHANNEL_ABOUT }));
+    } catch {}
+  }
+
+  // Gives the storage channel the app's logo as its picture, once per logo.
+  async _brandChannel() {
+    try {
+      if (!fs.existsSync(CHANNEL_PHOTO)) return;
+      const bytes = fs.readFileSync(CHANNEL_PHOTO);
+      const mark = this.vault.get('channelId') + ':' + crypto.createHash('sha1').update(bytes).digest('hex');
+      if (this.vault.get('channelPhoto') === mark) return;
+      const file = await this.client.uploadFile({
+        file: new CustomFile('logo.png', bytes.length, '', bytes),
+        workers: 1,
+      });
+      await this.client.invoke(
+        new Api.channels.EditPhoto({
+          channel: new Api.InputChannel({ channelId: this.peer.channelId, accessHash: this.peer.accessHash }),
+          photo: new Api.InputChatUploadedPhoto({ file }),
+        })
+      );
+      this.vault.set({ channelPhoto: mark });
+    } catch {}
+  }
+
+  // ---------- listing ----------
+
+  _entry(msg) {
+    let meta = null;
+    if (msg.message && msg.message.startsWith('{')) {
+      try {
+        const m = JSON.parse(msg.message);
+        if (m && m.td === 1) meta = m;
+      } catch {}
+    }
+    if (msg.document) {
+      const file = msg.file;
+      const e = {
+        id: msg.id,
+        type: 'file',
+        name: (meta && meta.n) || (file && file.name) || `file-${msg.id}`,
+        folder: normFolder(meta && meta.p),
+        size: Number(msg.document.size),
+        mime: msg.document.mimeType || '',
+        date: msg.date * 1000,
+        thumb: realThumbs(msg.document).length > 0,
+      };
+      // Piece of a file that was split because it was over the size limit.
+      if (meta && meta.g) {
+        e.group = meta.g;
+        e.partIndex = meta.i | 0;
+        e.partCount = meta.c | 0;
+        e.totalSize = Number(meta.s) || e.size;
+      }
+      return e;
+    }
+    if (meta && meta.d) {
+      return { id: msg.id, type: 'folder', path: normFolder(meta.d), date: msg.date * 1000 };
+    }
+    return null;
+  }
+
+  async refresh() {
+    await this._up();
+    const items = new Map();
+    for await (const msg of this.client.iterMessages(this.peer, {})) {
+      const e = this._entry(msg);
+      if (e) items.set(e.id, e);
+    }
+    this.items = items;
+    this.persist();
+    return this.snapshot();
+  }
+
+  // Turns the raw messages into the files the user sees: the pieces of a split
+  // file become one entry. Each file carries `partIds`, the message ids behind
+  // it, so delete / download / rename act on every piece. `id` is the first
+  // piece's id, so the rest of the app keeps treating a file as one thing.
+  _logical() {
+    const groups = new Map();
+    const files = [];
+    for (const e of this.items.values()) {
+      if (e.type !== 'file') continue;
+      if (e.group) {
+        if (!groups.has(e.group)) groups.set(e.group, []);
+        groups.get(e.group).push(e);
+      } else {
+        files.push({
+          id: e.id, type: 'file', name: e.name, folder: e.folder, size: e.size,
+          mime: e.mime, date: e.date, thumb: e.thumb, partIds: [e.id],
+        });
+      }
+    }
+    for (const parts of groups.values()) {
+      parts.sort((a, b) => a.partIndex - b.partIndex);
+      const first = parts[0];
+      const complete = parts.length === first.partCount && parts.every((p, i) => p.partIndex === i);
+      files.push({
+        id: first.id, type: 'file', name: first.name, folder: first.folder,
+        size: first.totalSize || parts.reduce((s, p) => s + p.size, 0),
+        mime: first.mime, date: Math.min(...parts.map((p) => p.date)), thumb: false,
+        split: true, complete, partCount: first.partCount, partIds: parts.map((p) => p.id),
+      });
+    }
+    this._logicalCache = files;
+    return files;
+  }
+
+  _file(id) {
+    return (this._logicalCache || this._logical()).find((f) => f.id === id) || null;
+  }
+
+  snapshot() {
+    const folders = new Set();
+    const addFolder = (p) => {
+      let cur = p; // every ancestor exists too
+      while (cur !== '/') {
+        folders.add(cur);
+        cur = normFolder(path.posix.dirname(cur));
+      }
+    };
+    for (const e of this.items.values()) {
+      addFolder(e.type === 'file' ? e.folder : e.path);
+    }
+    const files = this._logical();
+    let used = 0;
+    for (const f of files) used += f.size;
+    return { files, folders: [...folders].sort(), used };
+  }
+
+  // ---------- previews ----------
+
+  // Small preview of a file as a data: URL, or null. Kept in memory only, so
+  // nothing readable is left on disk behind the app password.
+  thumbnail(id) {
+    if (!this.thumbs) this.thumbs = new Map();
+    if (this.thumbs.has(id)) return this.thumbs.get(id);
+    // One at a time, so a big folder does not flood Telegram with requests.
+    const job = (this.thumbChain || Promise.resolve()).then(async () => {
+      if (!this.client || !this.peer) return null;
+      await this._up();
+      const [msg] = await this.client.getMessages(this.peer, { ids: [id] });
+      if (!msg || !msg.document) return null;
+      const sizes = realThumbs(msg.document);
+      if (!sizes.length) return null;
+      const pick = sizes.find((s) => s.type === 'm') || sizes[0];
+      const buf = await this.client.downloadMedia(msg, { thumb: pick });
+      if (!buf || !buf.length) return null;
+      return 'data:image/jpeg;base64,' + Buffer.from(buf).toString('base64');
+    });
+    this.thumbChain = job.catch(() => null);
+    const cached = job.catch(() => {
+      this.thumbs.delete(id);
+      return null;
+    });
+    this.thumbs.set(id, cached);
+    return cached;
+  }
+
+  // ---------- folders ----------
+
+  async createFolder(parent, name) {
+    const clean = String(name).replace(/[\\/]/g, ' ').trim();
+    if (!clean) throw new Error('Give the folder a name.');
+    const p = joinFolder(parent, clean);
+    if (this.snapshot().folders.includes(p)) throw new Error('A folder with that name already exists.');
+    const msg = await this.client.sendMessage(this.peer, { message: JSON.stringify({ td: 1, d: p }) });
+    this.items.set(msg.id, { id: msg.id, type: 'folder', path: p, date: Date.now() });
+    return this.snapshot();
+  }
+
+  async _setText(id, meta) {
+    await this.client.editMessage(this.peer, { message: id, text: JSON.stringify(meta) });
+  }
+
+  // Moves or renames a folder with everything in it.
+  async moveFolder(from, to) {
+    from = normFolder(from);
+    to = normFolder(to);
+    if (from === '/' || from === to) return this.snapshot();
+    if (isInside(from, to)) throw new Error('A folder cannot be moved into itself.');
+    const swap = (p) => normFolder(to + p.slice(from.length));
+    let hadMarker = false;
+    for (const e of [...this.items.values()]) {
+      if (e.type === 'file' && isInside(from, e.folder)) {
+        const folder = swap(e.folder);
+        const meta = { td: 1, p: folder, n: e.name };
+        if (e.group) { meta.g = e.group; meta.i = e.partIndex; meta.c = e.partCount; meta.s = e.totalSize; }
+        await this._setText(e.id, meta);
+        e.folder = folder;
+      } else if (e.type === 'folder' && isInside(from, e.path)) {
+        const p = swap(e.path);
+        await this._setText(e.id, { td: 1, d: p });
+        e.path = p;
+        hadMarker = true;
+      }
+    }
+    if (!hadMarker && !this.snapshot().folders.includes(to)) {
+      const msg = await this.client.sendMessage(this.peer, { message: JSON.stringify({ td: 1, d: to }) });
+      this.items.set(msg.id, { id: msg.id, type: 'folder', path: to, date: Date.now() });
+    }
+    return this.snapshot();
+  }
+
+  async deleteFolder(folder) {
+    folder = normFolder(folder);
+    if (folder === '/') throw new Error('The top folder cannot be deleted.');
+    const ids = [];
+    for (const e of this.items.values()) {
+      if (isInside(folder, e.type === 'file' ? e.folder : e.path)) ids.push(e.id);
+    }
+    await this._delete(ids);
+    // Keep the parent visible even if this was the only thing in it.
+    const parent = normFolder(path.posix.dirname(folder));
+    if (parent !== '/' && !this.snapshot().folders.includes(parent)) {
+      const msg = await this.client.sendMessage(this.peer, { message: JSON.stringify({ td: 1, d: parent }) });
+      this.items.set(msg.id, { id: msg.id, type: 'folder', path: parent, date: Date.now() });
+    }
+    return this.snapshot();
+  }
+
+  // ---------- files ----------
+
+  async _delete(ids) {
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      await this.client.deleteMessages(this.peer, chunk, { revoke: true });
+      chunk.forEach((id) => this.items.delete(id));
+    }
+  }
+
+  async deleteFiles(ids) {
+    const folders = new Set();
+    const msgIds = [];
+    for (const id of ids) {
+      const f = this._file(id);
+      if (!f) continue;
+      folders.add(f.folder);
+      for (const pid of f.partIds) if (this.items.has(pid)) msgIds.push(pid); // every piece
+    }
+    await this._delete(msgIds);
+    // Don't let a folder vanish just because its last file was removed.
+    const still = this.snapshot().folders;
+    for (const f of folders) {
+      if (f !== '/' && !still.includes(f)) {
+        const msg = await this.client.sendMessage(this.peer, { message: JSON.stringify({ td: 1, d: f }) });
+        this.items.set(msg.id, { id: msg.id, type: 'folder', path: f, date: Date.now() });
+      }
+    }
+    return this.snapshot();
+  }
+
+  async updateFile(id, { name, folder }) {
+    const f = this._file(id);
+    if (!f) throw new Error('That file no longer exists.');
+    const newName = name !== undefined ? String(name).replace(/[\\/]/g, ' ').trim() : f.name;
+    if (!newName) throw new Error('Give the file a name.');
+    const newFolder = folder !== undefined ? normFolder(folder) : f.folder;
+    if (newName === f.name && newFolder === f.folder) return this.snapshot();
+    // Rewrite every piece's caption, keeping that piece's own split fields.
+    for (const pid of f.partIds) {
+      const e = this.items.get(pid);
+      if (!e) continue;
+      const meta = { td: 1, p: newFolder, n: newName };
+      if (e.group) { meta.g = e.group; meta.i = e.partIndex; meta.c = e.partCount; meta.s = e.totalSize; }
+      await this._setText(pid, meta);
+      e.name = newName;
+      e.folder = newFolder;
+    }
+    return this.snapshot();
+  }
+
+  // ---------- transfers ----------
+
+  // Local paths (files or whole folders) -> upload jobs under `folder`.
+  enqueueUploads(paths, folder) {
+    folder = normFolder(folder);
+    const walk = (p, dest) => {
+      let st;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        return;
+      }
+      if (st.isDirectory()) {
+        const sub = joinFolder(dest, path.basename(p));
+        const names = fs.readdirSync(p);
+        if (!names.length) this._enqueue({ kind: 'mkdir', name: path.basename(p), folder: sub });
+        for (const n of names) walk(path.join(p, n), sub);
+      } else if (st.isFile()) {
+        const base = path.basename(p);
+        if (st.size > PART_LIMIT) {
+          // Too big for one Telegram file: upload it as several pieces.
+          const group = crypto.randomBytes(8).toString('hex');
+          const count = Math.ceil(st.size / PART_LIMIT);
+          for (let i = 0; i < count; i++) {
+            const offset = i * PART_LIMIT;
+            this._enqueue({
+              kind: 'upload', src: p, fileName: base, name: `${base} (part ${i + 1} of ${count})`,
+              folder: dest, size: Math.min(PART_LIMIT, st.size - offset), mtime: st.mtimeMs,
+              partOffset: offset, group, partIndex: i, partCount: count, totalSize: st.size,
+            });
+          }
+        } else {
+          this._enqueue({ kind: 'upload', src: p, fileName: base, name: base, folder: dest, size: st.size, mtime: st.mtimeMs, partOffset: 0 });
+        }
+      }
+    };
+    for (const p of paths) walk(p, folder);
+  }
+
+  _downloadJob(f, dest) {
+    // A split file is one download job that fetches every piece and joins them.
+    if (f.split) return { kind: 'download', name: f.name, parts: f.partIds, size: f.size, dest, incomplete: !f.complete };
+    return { kind: 'download', name: f.name, id: f.id, size: f.size, dest };
+  }
+
+  enqueueDownloads(ids, destDir) {
+    for (const id of ids) {
+      const f = this._file(id);
+      if (f) this._enqueue(this._downloadJob(f, destDir));
+    }
+  }
+
+  // Downloads a folder, keeping its structure under destDir.
+  enqueueFolderDownload(folder, destDir) {
+    folder = normFolder(folder);
+    const base = normFolder(path.posix.dirname(folder));
+    for (const f of this._logical()) {
+      if (isInside(folder, f.folder)) {
+        const rel = f.folder.slice(base === '/' ? 1 : base.length + 1);
+        this._enqueue(this._downloadJob(f, path.join(destDir, ...rel.split('/'))));
+      }
+    }
+  }
+
+  _enqueue(job) {
+    job.tid = this.nextTransfer++;
+    this.queue.push(job);
+    this._report(job, 'queued', 0);
+    if (job.kind === 'upload') this._saveUploads(true);
+    this._pump();
+  }
+
+  _report(job, status, progress, error) {
+    if (status !== 'active') job.speed = 0; // only a moving transfer has a speed
+    this.emit('transfer', {
+      tid: job.tid,
+      kind: job.kind,
+      name: job.name,
+      size: job.size || 0,
+      status,
+      progress,
+      error,
+      speed: job.speed || 0,
+    });
+  }
+
+  async _pump() {
+    if (this.running) return;
+    this.running = true;
+    while (this.queue.length) {
+      if (!this.client || !this.peer) {
+        // Locked or signed out: unfinished uploads stay saved for next time.
+        this.queue = [];
+        break;
+      }
+      const job = this.queue.shift();
+      this.current = job;
+      try {
+        this._report(job, 'active', job.done && job.size ? (job.done * PART_SIZE) / job.size : 0);
+        if (job.kind === 'upload') {
+          // Offline right now: wait for the connection instead of failing.
+          await this._persistently(job, this.client, () => 0, () => this._up());
+          await this._upload(job);
+        } else {
+          await this._up();
+          if (job.kind === 'download') await this._download(job);
+          else if (job.kind === 'mkdir') await this._mkdir(job);
+        }
+        this._report(job, 'done', 1);
+      } catch (err) {
+        const code = err && err.message;
+        if (code === 'INTERRUPTED') {
+          // Locked or signed out mid-upload. The job stays saved in the
+          // vault and comes back, at the part it reached, on the next unlock.
+          this.current = null;
+          continue;
+        }
+        if (code === 'CANCELLED') {
+          this.current = null;
+          this._report(job, 'cancelled', 0);
+          this._saveUploads(true);
+          continue;
+        }
+        if (channelGone(err) && !job.retried) {
+          job.retried = true;
+          try {
+            await this.recover();
+            this.queue.unshift(job);
+            continue;
+          } catch {}
+        }
+        this._report(job, 'error', 0, friendly(err));
+      }
+      this.current = null;
+      if (job.kind === 'upload') this._saveUploads(true);
+      if (job.kind !== 'download') {
+        this.persist();
+        this.emit('changed', this.snapshot());
+      }
+    }
+    this.running = false;
+  }
+
+  _throttled(job) {
+    let last = 0;
+    let lastBytes = 0;
+    let lastT = Date.now();
+    return (fraction) => {
+      const now = Date.now();
+      if (now - last > 200) {
+        last = now;
+        const bytes = Math.min(1, fraction) * (job.size || 0);
+        const dt = (now - lastT) / 1000;
+        if (dt > 0 && bytes >= lastBytes) {
+          const inst = (bytes - lastBytes) / dt; // bytes per second since last tick
+          job.speed = job.speed ? job.speed * 0.6 + inst * 0.4 : inst; // smoothed
+        }
+        lastBytes = bytes;
+        lastT = now;
+        this._report(job, 'active', Math.min(1, fraction));
+      }
+    };
+  }
+
+  async _mkdir(job) {
+    if (this.snapshot().folders.includes(job.folder)) return;
+    const msg = await this.client.sendMessage(this.peer, { message: JSON.stringify({ td: 1, d: job.folder }) });
+    this.items.set(msg.id, { id: msg.id, type: 'folder', path: job.folder, date: Date.now() });
+  }
+
+  // Runs one Telegram call for an upload, and keeps trying while the
+  // connection is down. Only a real refusal from Telegram ends it.
+  async _persistently(job, client, progress, call) {
+    for (;;) {
+      if (job.cancelled) throw new Error('CANCELLED');
+      if (this.client !== client) throw new Error('INTERRUPTED');
+      try {
+        const res = await withTimeout(call(), 120000);
+        if (job.waiting) {
+          job.waiting = false;
+          this._report(job, 'active', progress());
+        }
+        return res;
+      } catch (err) {
+        if (isRefusal(err)) throw err;
+        job.waiting = true;
+        this._report(job, 'waiting', progress());
+        await sleep(err && err.seconds ? err.seconds * 1000 : 3000);
+      }
+    }
+  }
+
+  // Sends a file in 512 KB parts and remembers how far it got, so a dropped
+  // connection or a closed app continues from that part instead of the start.
+  async _upload(job) {
+    if (job.size === 0) throw new Error('Telegram cannot store empty files.');
+    const client = this.client;
+    const total = Math.ceil(job.size / PART_SIZE);
+    const big = job.size > 10 * 1024 * 1024;
+    if (!job.fileId) {
+      job.fileId = bigInt.fromArray([...crypto.randomBytes(8)], 256).shiftRight(1).toString();
+      job.done = 0;
+    }
+    const fileId = bigInt(job.fileId);
+    const progress = () => job.done / total;
+    const tick = this._throttled(job);
+    const base = job.partOffset || 0; // where this piece starts in the source file
+
+    const fd = await fs.promises.open(job.src, 'r');
+    try {
+      let next = job.done;
+      const finished = new Set();
+      const worker = async () => {
+        while (next < total) {
+          const i = next++;
+          const len = Math.min(PART_SIZE, job.size - i * PART_SIZE);
+          const bytes = Buffer.alloc(len);
+          await fd.read(bytes, 0, len, base + i * PART_SIZE);
+          await this._persistently(job, client, progress, () =>
+            client.invoke(
+              big
+                ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
+                : new Api.upload.SaveFilePart({ fileId, filePart: i, bytes })
+            )
+          );
+          if (this.client !== client) throw new Error('INTERRUPTED');
+          finished.add(i);
+          while (finished.has(job.done)) finished.delete(job.done++);
+          this._saveUploads(false);
+          if (!job.waiting) tick(progress());
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
+    } finally {
+      await fd.close();
+    }
+
+    const logicalName = job.fileName || job.name;
+    const tgName = job.group ? `${logicalName}.part${String(job.partIndex + 1).padStart(3, '0')}` : logicalName;
+    const file = big
+      ? new Api.InputFileBig({ id: fileId, parts: total, name: tgName })
+      : new Api.InputFile({ id: fileId, parts: total, name: tgName, md5Checksum: '' });
+    const meta = { td: 1, p: job.folder, n: logicalName };
+    if (job.group) { meta.g = job.group; meta.i = job.partIndex; meta.c = job.partCount; meta.s = job.totalSize; }
+    // No thumbnail for a piece of a split file; it would only show part of it.
+    const thumb = job.group ? null : await makeThumb(job.src);
+    let msg;
+    try {
+      msg = await this._persistently(job, client, () => 1, () =>
+        client.sendFile(this.peer, {
+          file,
+          caption: JSON.stringify(meta),
+          forceDocument: true,
+          thumb: thumb || undefined,
+        })
+      );
+    } catch (err) {
+      // Telegram only keeps unfinished parts for a while. If they have
+      // expired, send the whole file again, once.
+      const code = (err && err.errorMessage) || '';
+      if (/FILE_PART|FILE_ID_INVALID|MD5_CHECKSUM/.test(code) && !job.restarted) {
+        job.restarted = true;
+        job.fileId = null;
+        job.done = 0;
+        return this._upload(job);
+      }
+      throw err;
+    } finally {
+      if (thumb) fs.rmSync(thumb, { force: true });
+    }
+    const e = this._entry(msg);
+    if (e) this.items.set(e.id, e);
+  }
+
+  // ---------- unfinished uploads ----------
+
+  // Writes the uploads still to do into the vault, so they survive a restart.
+  _saveUploads(now) {
+    const write = () => {
+      this.uploadsSavedAt = Date.now();
+      if (!this.vault.unlocked) return;
+      const list = [this.current, ...this.queue]
+        .filter((j) => j && j.kind === 'upload' && !j.cancelled)
+        .map((j) => ({
+          name: j.name, fileName: j.fileName, src: j.src, folder: j.folder, size: j.size, mtime: j.mtime,
+          partOffset: j.partOffset || 0, group: j.group, partIndex: j.partIndex, partCount: j.partCount, totalSize: j.totalSize,
+          fileId: j.fileId || null, done: j.done || 0,
+        }));
+      this.vault.set({ uploads: list });
+    };
+    if (now || Date.now() - (this.uploadsSavedAt || 0) > 2000) write();
+  }
+
+  // Puts back the uploads that were unfinished when the app last closed.
+  restoreUploads() {
+    if (this.uploadsRestored) return;
+    this.uploadsRestored = true;
+    const saved = this.vault.get('uploads');
+    if (!Array.isArray(saved)) return;
+    for (const u of saved) {
+      let st;
+      try {
+        st = fs.statSync(u.src);
+      } catch {
+        continue; // the file was moved or deleted meanwhile
+      }
+      // A split piece reads a range of the source; compare against the whole file.
+      const same = st.mtimeMs === u.mtime && (u.group ? true : st.size === u.size);
+      this._enqueue({
+        kind: 'upload', name: u.name, fileName: u.fileName, src: u.src, folder: u.folder, size: u.size, mtime: st.mtimeMs,
+        partOffset: u.partOffset || 0, group: u.group, partIndex: u.partIndex, partCount: u.partCount, totalSize: u.totalSize,
+        // a file changed on disk starts over; an untouched one continues
+        fileId: same ? u.fileId : null, done: same ? u.done : 0,
+      });
+    }
+  }
+
+  cancelTransfer(tid) {
+    const queued = this.queue.find((j) => j.tid === tid);
+    if (queued) {
+      this.queue = this.queue.filter((j) => j !== queued);
+      this._report(queued, 'cancelled', 0);
+    } else if (this.current && this.current.tid === tid) {
+      this.current.cancelled = true;
+    }
+    this._saveUploads(true);
+  }
+
+  async _download(job) {
+    if (job.parts) return this._downloadSplit(job);
+    const [msg] = await this.client.getMessages(this.peer, { ids: [job.id] });
+    if (!msg || !msg.document) throw new Error('That file no longer exists.');
+    fs.mkdirSync(job.dest, { recursive: true });
+    const target = uniquePath(path.join(job.dest, safeName(job.name)));
+    const tick = this._throttled(job);
+    try {
+      await this.client.downloadMedia(msg, {
+        outputFile: target,
+        progressCallback: (got, total) => tick(Number(got) / Math.max(1, Number(total))),
+      });
+    } catch (err) {
+      fs.rmSync(target, { force: true });
+      throw err;
+    }
+    job.saved = target;
+  }
+
+  // Downloads every piece of a split file and joins them, in order, into one
+  // file that is byte-for-byte the original. The user never sees the pieces.
+  async _downloadSplit(job) {
+    if (job.incomplete) throw new Error('This file did not finish uploading, so it cannot be downloaded yet.');
+    fs.mkdirSync(job.dest, { recursive: true });
+    const target = uniquePath(path.join(job.dest, safeName(job.name)));
+    const tmp = target + '.part';
+    const tick = this._throttled(job);
+    let doneBytes = 0;
+    const out = fs.createWriteStream(tmp);
+    try {
+      for (const id of job.parts) {
+        const [msg] = await this.client.getMessages(this.peer, { ids: [id] });
+        if (!msg || !msg.document) throw new Error('A piece of this file is missing in Telegram.');
+        const piece = path.join(os.tmpdir(), `td-dl-${crypto.randomBytes(8).toString('hex')}`);
+        try {
+          await this.client.downloadMedia(msg, {
+            outputFile: piece,
+            progressCallback: (got) => tick((doneBytes + Number(got)) / Math.max(1, job.size)),
+          });
+          await new Promise((res, rej) => {
+            const rs = fs.createReadStream(piece);
+            rs.on('error', rej);
+            rs.on('end', res);
+            rs.pipe(out, { end: false });
+          });
+          doneBytes += Number(msg.document.size);
+        } finally {
+          fs.rmSync(piece, { force: true });
+        }
+      }
+      await new Promise((res) => out.end(res));
+      fs.renameSync(tmp, target);
+    } catch (err) {
+      out.destroy();
+      fs.rmSync(tmp, { force: true });
+      throw err;
+    }
+    job.saved = target;
+  }
+}
+
+function safeName(name) {
+  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'file';
+}
+
+function uniquePath(p) {
+  if (!fs.existsSync(p)) return p;
+  const { dir, name, ext } = path.parse(p);
+  for (let i = 1; ; i++) {
+    const candidate = path.join(dir, `${name} (${i})${ext}`);
+    if (!fs.existsSync(candidate)) return candidate;
+  }
+}
+
+module.exports = { TelegramDrive, friendly, channelGone };

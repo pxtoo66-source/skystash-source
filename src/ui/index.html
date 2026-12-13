@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+  <title>SkyStash</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Sign-in / lock screens -->
+  <section id="auth" class="auth" hidden>
+    <div class="card">
+      <div class="brand">
+        <img src="logo.png" width="44" height="44" alt="">
+        <span>SkyStash</span>
+      </div>
+      <h1 id="auth-title"></h1>
+      <p id="auth-text" class="muted"></p>
+      <form id="auth-form" autocomplete="off"></form>
+      <p id="auth-error" class="error" role="alert"></p>
+      <div id="auth-foot" class="foot"></div>
+    </div>
+  </section>
+
+  <!-- The drive -->
+  <section id="drive" class="drive" hidden>
+    <aside class="side">
+      <div class="brand small">
+        <img src="logo.png" width="34" height="34" alt="">
+        <span>SkyStash</span>
+      </div>
+      <button id="btn-upload" class="primary">Upload files</button>
+      <button id="btn-mkdir">New folder</button>
+      <nav id="tree" class="tree" aria-label="Folders"></nav>
+      <div class="side-foot">
+        <div id="usage" class="muted"></div>
+        <button id="btn-settings" class="settings-btn" title="Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+          <span id="account-name">Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="top">
+        <div id="crumbs" class="crumbs"></div>
+        <input id="search" type="search" placeholder="Search all files" aria-label="Search">
+        <button id="btn-view" title="Switch between grid and list">List view</button>
+        <button id="btn-refresh" title="Refresh">Refresh</button>
+      </header>
+      <div id="bulk" class="bulk" hidden>
+        <span id="bulk-count"></span>
+        <button data-act="download">Download</button>
+        <button data-act="rename">Rename</button>
+        <button data-act="move">Move</button>
+        <button data-act="delete" class="danger">Delete</button>
+        <button data-act="clear" class="link">Clear</button>
+      </div>
+      <div id="list" class="list" tabindex="0"></div>
+      <div id="drop" class="drop" hidden><div>Drop to upload here</div></div>
+    </main>
+
+    <div id="transfers" class="transfers" hidden>
+      <header><span id="transfers-title">Transfers</span><button id="transfers-clear" class="link">Clear finished</button></header>
+      <div id="transfers-list"></div>
+    </div>
+  </section>
+
+  <div id="modal" class="modal" hidden>
+    <form class="card" id="modal-form">
+      <h2 id="modal-title"></h2>
+      <p id="modal-text" class="muted"></p>
+      <div id="modal-body"></div>
+      <p id="modal-error" class="error" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="modal-cancel">Cancel</button>
+        <button type="submit" id="modal-ok" class="primary">OK</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

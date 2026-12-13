@@ -1,0 +1,55 @@
+{
+  "name": "skystash",
+  "productName": "SkyStash",
+  "version": "0.3.0",
+  "description": "A cloud drive that stores your files in your own Telegram account",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win --publish never"
+  },
+  "build": {
+    "appId": "app.skystash.desktop",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "electronDist": "node_modules/electron/dist",
+    "npmRebuild": false,
+    "afterPack": "build/after-pack.js",
+    "publish": {
+      "provider": "github",
+      "owner": "pxtoo66-source",
+      "repo": "skystash"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "license": "build/license.txt",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "shortcutName": "SkyStash",
+      "artifactName": "SkyStash-Setup.exe",
+      "createDesktopShortcut": true,
+      "runAfterFinish": true
+    }
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "telegram": "^2.26.22"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "rcedit": "^4.0.1"
+  }
+}

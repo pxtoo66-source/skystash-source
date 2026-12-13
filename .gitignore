@@ -1,0 +1,15 @@
+# dependencies and build output
+node_modules/
+dist/
+*.exe
+*.blockmap
+
+# local app data / secrets — never commit
+vault.json
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+# Private key material
+src/secrets.js
