@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { Vault } = require('./vault');
 const { TelegramDrive, friendly, channelGone } = require('./tg');
 const config = require('./config');
+const whatsNew = require('./whatsnew');
 
 // The app was first called TeleDrive: bring its saved login over, once.
 try {
@@ -52,6 +53,12 @@ async function state(extra) {
   if (s.stage === 'drive') {
     s.drive = drive.snapshot(); // the saved list, shown while Telegram connects
     s.me = vault.get('me') || null;
+    // Once per version: what changed, for the page to show.
+    const version = app.getVersion();
+    if (vault.get('seenVersion') !== version) {
+      vault.set({ seenVersion: version });
+      if (whatsNew[version]) s.news = { version, items: whatsNew[version] };
+    }
     if (!s.me) {
       // First run only: afterwards the name comes from the vault instantly.
       drive.me().then((me) => { emit('me', me); emit('owner', { owner: isOwner() }); }).catch(() => {});
@@ -166,6 +173,7 @@ function registerIpc() {
   });
 
   handle('vault:lock', async () => {
+    drive.saveProgress();
     await drive.disconnect();
     vault.lock();
     return state();
@@ -239,6 +247,16 @@ function registerIpc() {
       return res;
     }
   };
+  // Optional encryption of files before upload (see tg.js).
+  handle('enc:set', async (passphrase) => {
+    drive.setEncPassphrase(passphrase);
+    return { drive: drive.snapshot() };
+  });
+  handle('enc:on', async (on) => {
+    drive.setEncOn(on);
+    return { drive: drive.snapshot() };
+  });
+
   handle('drive:refresh', healing(async () => ({ drive: await drive.refresh() })));
   handle('drive:mkdir', healing(async (parent, name) => ({ drive: await drive.createFolder(parent, name) })));
   handle('drive:moveFolder', healing(async (from, to) => ({ drive: await drive.moveFolder(from, to) })));
@@ -391,6 +409,9 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', async () => {
-  if (drive) await drive.disconnect();
+  if (drive) {
+    drive.saveProgress();
+    await drive.disconnect();
+  }
   app.quit();
 });

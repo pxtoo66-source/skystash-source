@@ -319,6 +319,7 @@ function setState(s) {
     view.selected.clear();
     if (s.drive) setDrive(s.drive); // saved list first, fresh one right after
     refresh();
+    if (s.news) showNews(s.news);
   } else {
     showAuth(s.stage);
     if (s.error) $('auth-error').textContent = s.error;
@@ -329,6 +330,7 @@ function setDrive(d) {
   view.files = d.files;
   view.folders = d.folders;
   view.used = d.used;
+  view.enc = d.enc || { on: false, ready: false, used: false };
   if (view.cwd !== '/' && !view.folders.includes(view.cwd)) view.cwd = '/';
   for (const key of [...view.selected]) {
     const alive = key[0] === 'f' ? view.files.some((f) => 'f:' + f.id === key) : view.folders.includes(key.slice(2));
@@ -438,7 +440,7 @@ function render() {
     .sort((a, b) => a.name.localeCompare(b.name))
     .forEach((f) => {
       rows.push(
-        row('f:' + f.id, preview(f), f.name, view.query ? f.folder : '', fmtSize(f.size), fmtDate(f.date), () => download([f.id], []))
+        row('f:' + f.id, preview(f), f.name, [f.enc ? 'Encrypted' : '', view.query ? f.folder : ''].filter(Boolean).join(' · '), fmtSize(f.size), fmtDate(f.date), () => download([f.id], []))
       );
     });
 
@@ -701,6 +703,53 @@ const editKeys = () =>
     onSubmit: ({ id, hash }) => run('keys:replace', id, hash),
   });
 
+// Shown once after an update: the short list of what changed.
+function showNews(news) {
+  $('modal-title').textContent = `What's new in SkyStash ${news.version}`;
+  $('modal-text').textContent = '';
+  $('modal-error').textContent = '';
+  $('modal-ok').hidden = true;
+  $('modal-cancel').textContent = 'Got it';
+  $('modal-body').replaceChildren(h('ul', { class: 'news' }, news.items.map((t) => h('li', {}, t))));
+  $('modal-cancel').onclick = closeSettings;
+  $('modal-form').onsubmit = (e) => { e.preventDefault(); closeSettings(); };
+  $('modal').hidden = false;
+}
+
+// Encryption before upload. The first time it asks for a passphrase; after
+// that the row just switches it on and off.
+const ENC_WARNING = 'Files you upload from now on are scrambled on this computer first, so only someone with this passphrase can read them. '
+  + 'If you forget the passphrase, those files cannot be recovered by anyone. File names and sizes are not hidden, and encrypted files have no preview picture.';
+
+async function encryptionSetting() {
+  const enc = view.enc || {};
+  if (enc.ready) {
+    const err = await run('enc:on', !enc.on);
+    toast(err || (enc.on ? 'Encryption is off. New uploads are not encrypted.' : 'Encryption is on for new uploads.'));
+    return;
+  }
+  if (enc.used) {
+    await modal({
+      title: 'Encryption passphrase',
+      text: 'This drive has encrypted files. Enter the passphrase they were made with to open them and to encrypt new uploads.',
+      fields: [{ name: 'pass', label: 'Passphrase', type: 'password' }],
+      ok: 'Unlock encrypted files',
+      onSubmit: ({ pass }) => run('enc:set', pass),
+    });
+    return;
+  }
+  await modal({
+    title: 'Encrypt uploads',
+    text: ENC_WARNING,
+    fields: [
+      { name: 'pass', label: 'New passphrase (8 characters or more)', type: 'password' },
+      { name: 'again', label: 'Type it again', type: 'password' },
+    ],
+    ok: 'Turn on encryption',
+    onSubmit: ({ pass, again }) => (pass !== again ? 'The two passphrases do not match.' : run('enc:set', pass)),
+  });
+}
+
 function closeSettings() {
   $('modal').hidden = true;
   $('modal-ok').hidden = false;
@@ -729,6 +778,13 @@ function openSettings() {
   rows.push(h('div', { class: 'set-note' },
     `${view.files.length} file${view.files.length === 1 ? '' : 's'} · ${fmtSize(view.used) || '0 B'} stored in Telegram`));
   rows.push(settingRow('Change app password', 'The password that unlocks this app', () => { closeSettings(); changePassword(); }));
+  const enc = view.enc || {};
+  rows.push(settingRow(
+    enc.on ? 'Encrypt uploads: On' : 'Encrypt uploads: Off',
+    enc.ready
+      ? (enc.on ? 'New uploads are encrypted with your passphrase. Click to turn off.' : 'Click to encrypt new uploads again.')
+      : (enc.used ? 'Enter your passphrase to open your encrypted files' : 'Scramble files on this computer before they are uploaded'),
+    () => { closeSettings(); encryptionSetting(); }));
   rows.push(settingRow('Lock now', 'Hide your files until the password is entered again', () => { closeSettings(); lockNow(); }));
   if (acct.owner) {
     rows.push(settingRow('API keys (owner)', 'Replace this app’s Telegram developer keys', () => { closeSettings(); editKeys(); }));

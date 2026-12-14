@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { pipeline } = require('stream/promises');
 const bigInt = require('big-integer');
 const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
@@ -74,6 +75,50 @@ const PART_SIZE = 512 * 1024;
 // is uploaded as several pieces under one group and joined back on download.
 // 1900 MB is a whole number of 512 KB chunks (3800) and stays under the limit.
 const PART_LIMIT = Number(process.env.TD_PART_LIMIT) || 1900 * 1024 * 1024;
+
+// ---------- optional encryption ----------
+// Files can be encrypted on this computer before they leave it: AES-256 in
+// counter mode, with a key made from a passphrase only the user knows. Counter
+// mode lets any 512 KB part be encrypted on its own, so resuming and split
+// files keep working. Each Telegram file has its own random starting counter
+// (iv). File names, folders and sizes are NOT hidden, only the contents.
+const ENC_CHECK = 'skystash-key-check';
+
+function encKeyFrom(passphrase, salt) {
+  return crypto.scryptSync(String(passphrase), salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 128 * 1024 * 1024 });
+}
+
+// A few bytes that tell a right key from a wrong one without revealing it.
+function encCheck(key) {
+  return crypto.createHmac('sha256', key).update(ENC_CHECK).digest().subarray(0, 6).toString('base64');
+}
+
+// The counter for 16-byte block number `block` of a stream that starts at `iv`.
+function ctrAt(iv, block) {
+  const out = Buffer.from(iv);
+  let carry = block;
+  for (let i = 15; i >= 0 && carry > 0; i--) {
+    const sum = out[i] + (carry % 256);
+    out[i] = sum & 255;
+    carry = Math.floor(carry / 256) + (sum >> 8);
+  }
+  return out;
+}
+
+// Encrypts or decrypts (same operation) `bytes` that sit at `offset` in the stream.
+// `offset` must be a multiple of 16; PART_SIZE is.
+function cryptPart(key, iv, offset, bytes) {
+  return crypto.createCipheriv('aes-256-ctr', key, ctrAt(iv, offset / 16)).update(bytes);
+}
+
+// The caption that describes a stored file: where it is, its name, and, when
+// they apply, its place in a split file and how it was encrypted.
+function fileMeta(e, folder, name) {
+  const meta = { td: 1, p: folder, n: name };
+  if (e.group) { meta.g = e.group; meta.i = e.partIndex; meta.c = e.partCount; meta.s = e.totalSize; }
+  if (e.enc) { meta.e = 1; meta.es = e.enc.s; meta.ec = e.enc.c; meta.ev = e.enc.v; }
+  return meta;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function withTimeout(promise, ms) {
@@ -435,6 +480,8 @@ class TelegramDrive {
         e.partCount = meta.c | 0;
         e.totalSize = Number(meta.s) || e.size;
       }
+      // Encrypted before upload: salt, key check and starting counter.
+      if (meta && meta.e === 1 && meta.es && meta.ec && meta.ev) e.enc = { s: meta.es, c: meta.ec, v: meta.ev };
       return e;
     }
     if (meta && meta.d) {
@@ -470,7 +517,7 @@ class TelegramDrive {
       } else {
         files.push({
           id: e.id, type: 'file', name: e.name, folder: e.folder, size: e.size,
-          mime: e.mime, date: e.date, thumb: e.thumb, partIds: [e.id],
+          mime: e.mime, date: e.date, thumb: e.thumb, partIds: [e.id], enc: !!e.enc,
         });
       }
     }
@@ -482,7 +529,7 @@ class TelegramDrive {
         id: first.id, type: 'file', name: first.name, folder: first.folder,
         size: first.totalSize || parts.reduce((s, p) => s + p.size, 0),
         mime: first.mime, date: Math.min(...parts.map((p) => p.date)), thumb: false,
-        split: true, complete, partCount: first.partCount, partIds: parts.map((p) => p.id),
+        split: true, complete, partCount: first.partCount, partIds: parts.map((p) => p.id), enc: !!first.enc,
       });
     }
     this._logicalCache = files;
@@ -508,7 +555,7 @@ class TelegramDrive {
     const files = this._logical();
     let used = 0;
     for (const f of files) used += f.size;
-    return { files, folders: [...folders].sort(), used };
+    return { files, folders: [...folders].sort(), used, enc: this.encStatus() };
   }
 
   // ---------- previews ----------
@@ -567,9 +614,7 @@ class TelegramDrive {
     for (const e of [...this.items.values()]) {
       if (e.type === 'file' && isInside(from, e.folder)) {
         const folder = swap(e.folder);
-        const meta = { td: 1, p: folder, n: e.name };
-        if (e.group) { meta.g = e.group; meta.i = e.partIndex; meta.c = e.partCount; meta.s = e.totalSize; }
-        await this._setText(e.id, meta);
+        await this._setText(e.id, fileMeta(e, folder, e.name));
         e.folder = folder;
       } else if (e.type === 'folder' && isInside(from, e.path)) {
         const p = swap(e.path);
@@ -644,13 +689,60 @@ class TelegramDrive {
     for (const pid of f.partIds) {
       const e = this.items.get(pid);
       if (!e) continue;
-      const meta = { td: 1, p: newFolder, n: newName };
-      if (e.group) { meta.g = e.group; meta.i = e.partIndex; meta.c = e.partCount; meta.s = e.totalSize; }
-      await this._setText(pid, meta);
+      await this._setText(pid, fileMeta(e, newFolder, newName));
       e.name = newName;
       e.folder = newFolder;
     }
     return this.snapshot();
+  }
+
+  // ---------- encryption settings ----------
+
+  encStatus() {
+    const e = this.vault.get('enc') || {};
+    return { on: !!(e.on && e.key), ready: !!e.key, used: this._encSample() !== null };
+  }
+
+  // Any encrypted file already in the drive. Its salt and check pin down the
+  // one passphrase that opens the drive's encrypted files.
+  _encSample() {
+    for (const e of this.items.values()) if (e.type === 'file' && e.enc) return e.enc;
+    return null;
+  }
+
+  // Makes the key from `passphrase` and turns encryption on. The salt comes
+  // from the storage channel, so the same passphrase gives the same key on any
+  // computer. If encrypted files exist, the passphrase must be theirs.
+  setEncPassphrase(passphrase) {
+    if (typeof passphrase !== 'string' || passphrase.length < 8) throw new Error('Use at least 8 characters.');
+    const sample = this._encSample();
+    const salt = sample
+      ? sample.s
+      : crypto.createHash('sha256').update('skystash-enc:' + this.vault.get('channelId')).digest().subarray(0, 16).toString('base64');
+    const key = encKeyFrom(passphrase, Buffer.from(salt, 'base64'));
+    const check = encCheck(key);
+    if (sample && check !== sample.c) throw new Error('That is not the passphrase your encrypted files were made with.');
+    this.vault.set({ enc: { on: true, salt, check, key: key.toString('base64') } });
+  }
+
+  setEncOn(on) {
+    const e = this.vault.get('enc');
+    if (!e || !e.key) throw new Error('Set an encryption passphrase first.');
+    this.vault.set({ enc: { ...e, on: !!on } });
+  }
+
+  // The key for a file encrypted as `enc` says, or null if this computer does not have it.
+  _encKeyFor(enc) {
+    const e = this.vault.get('enc');
+    if (!e || !e.key || e.salt !== enc.s || e.check !== enc.c) return null;
+    return Buffer.from(e.key, 'base64');
+  }
+
+  // How a new upload will be encrypted, or null when encryption is off.
+  _newEnc() {
+    const e = this.vault.get('enc');
+    if (!e || !e.on || !e.key) return null;
+    return { s: e.salt, c: e.check, v: crypto.randomBytes(16).toString('base64') };
   }
 
   // ---------- transfers ----------
@@ -682,10 +774,11 @@ class TelegramDrive {
               kind: 'upload', src: p, fileName: base, name: `${base} (part ${i + 1} of ${count})`,
               folder: dest, size: Math.min(PART_LIMIT, st.size - offset), mtime: st.mtimeMs,
               partOffset: offset, group, partIndex: i, partCount: count, totalSize: st.size,
+              enc: this._newEnc(),
             });
           }
         } else {
-          this._enqueue({ kind: 'upload', src: p, fileName: base, name: base, folder: dest, size: st.size, mtime: st.mtimeMs, partOffset: 0 });
+          this._enqueue({ kind: 'upload', src: p, fileName: base, name: base, folder: dest, size: st.size, mtime: st.mtimeMs, partOffset: 0, enc: this._newEnc() });
         }
       }
     };
@@ -860,6 +953,9 @@ class TelegramDrive {
     const progress = () => job.done / total;
     const tick = this._throttled(job);
     const base = job.partOffset || 0; // where this piece starts in the source file
+    const key = job.enc ? this._encKeyFor(job.enc) : null;
+    if (job.enc && !key) throw new Error('This upload is encrypted. Enter your encryption passphrase in Settings, then add the file again.');
+    const iv = job.enc ? Buffer.from(job.enc.v, 'base64') : null;
 
     const fd = await fs.promises.open(job.src, 'r');
     try {
@@ -869,8 +965,9 @@ class TelegramDrive {
         while (next < total) {
           const i = next++;
           const len = Math.min(PART_SIZE, job.size - i * PART_SIZE);
-          const bytes = Buffer.alloc(len);
+          let bytes = Buffer.alloc(len);
           await fd.read(bytes, 0, len, base + i * PART_SIZE);
+          if (key) bytes = cryptPart(key, iv, i * PART_SIZE, bytes);
           await this._persistently(job, client, progress, () =>
             client.invoke(
               big
@@ -895,10 +992,10 @@ class TelegramDrive {
     const file = big
       ? new Api.InputFileBig({ id: fileId, parts: total, name: tgName })
       : new Api.InputFile({ id: fileId, parts: total, name: tgName, md5Checksum: '' });
-    const meta = { td: 1, p: job.folder, n: logicalName };
-    if (job.group) { meta.g = job.group; meta.i = job.partIndex; meta.c = job.partCount; meta.s = job.totalSize; }
-    // No thumbnail for a piece of a split file; it would only show part of it.
-    const thumb = job.group ? null : await makeThumb(job.src);
+    const meta = fileMeta(job, job.folder, logicalName);
+    // No thumbnail for a piece of a split file (it would only show part of it),
+    // nor for an encrypted file (it would show what the encryption hides).
+    const thumb = job.group || job.enc ? null : await makeThumb(job.src);
     let msg;
     try {
       msg = await this._persistently(job, client, () => 1, () =>
@@ -939,11 +1036,17 @@ class TelegramDrive {
         .map((j) => ({
           name: j.name, fileName: j.fileName, src: j.src, folder: j.folder, size: j.size, mtime: j.mtime,
           partOffset: j.partOffset || 0, group: j.group, partIndex: j.partIndex, partCount: j.partCount, totalSize: j.totalSize,
-          fileId: j.fileId || null, done: j.done || 0,
+          fileId: j.fileId || null, done: j.done || 0, enc: j.enc || null,
         }));
       this.vault.set({ uploads: list });
     };
     if (now || Date.now() - (this.uploadsSavedAt || 0) > 2000) write();
+  }
+
+  // Called just before the app closes or locks: records exactly how far each
+  // upload got, so it continues from that part next time.
+  saveProgress() {
+    this._saveUploads(true);
   }
 
   // Puts back the uploads that were unfinished when the app last closed.
@@ -966,6 +1069,8 @@ class TelegramDrive {
         partOffset: u.partOffset || 0, group: u.group, partIndex: u.partIndex, partCount: u.partCount, totalSize: u.totalSize,
         // a file changed on disk starts over; an untouched one continues
         fileId: same ? u.fileId : null, done: same ? u.done : 0,
+        // an untouched file keeps its counter; one that starts over gets a new one
+        enc: u.enc ? (same ? u.enc : { ...u.enc, v: crypto.randomBytes(16).toString('base64') }) : null,
       });
     }
   }
@@ -988,16 +1093,34 @@ class TelegramDrive {
     fs.mkdirSync(job.dest, { recursive: true });
     const target = uniquePath(path.join(job.dest, safeName(job.name)));
     const tick = this._throttled(job);
+    const dec = this._decipherFor(msg);
+    // An encrypted file is fetched to a temporary name, then decrypted into place.
+    const fetched = dec ? target + '.part' : target;
     try {
       await this.client.downloadMedia(msg, {
-        outputFile: target,
+        outputFile: fetched,
         progressCallback: (got, total) => tick(Number(got) / Math.max(1, Number(total))),
       });
+      if (dec) {
+        await pipeline(fs.createReadStream(fetched), dec, fs.createWriteStream(target));
+        fs.rmSync(fetched, { force: true });
+      }
     } catch (err) {
+      fs.rmSync(fetched, { force: true });
       fs.rmSync(target, { force: true });
       throw err;
     }
     job.saved = target;
+  }
+
+  // The stream that turns a downloaded file back into the original, or null
+  // if it was not encrypted. Refuses early when this computer lacks the key.
+  _decipherFor(msg) {
+    const e = this._entry(msg);
+    if (!e || !e.enc) return null;
+    const key = this._encKeyFor(e.enc);
+    if (!key) throw new Error('This file is encrypted. Enter your encryption passphrase in Settings to open it.');
+    return crypto.createDecipheriv('aes-256-ctr', key, Buffer.from(e.enc.v, 'base64'));
   }
 
   // Downloads every piece of a split file and joins them, in order, into one
@@ -1014,6 +1137,7 @@ class TelegramDrive {
       for (const id of job.parts) {
         const [msg] = await this.client.getMessages(this.peer, { ids: [id] });
         if (!msg || !msg.document) throw new Error('A piece of this file is missing in Telegram.');
+        const dec = this._decipherFor(msg); // each piece has its own counter
         const piece = path.join(os.tmpdir(), `td-dl-${crypto.randomBytes(8).toString('hex')}`);
         try {
           await this.client.downloadMedia(msg, {
@@ -1022,9 +1146,11 @@ class TelegramDrive {
           });
           await new Promise((res, rej) => {
             const rs = fs.createReadStream(piece);
+            const src = dec ? rs.pipe(dec) : rs;
             rs.on('error', rej);
-            rs.on('end', res);
-            rs.pipe(out, { end: false });
+            src.on('error', rej);
+            src.on('end', res);
+            src.pipe(out, { end: false });
           });
           doneBytes += Number(msg.document.size);
         } finally {
@@ -1055,4 +1181,4 @@ function uniquePath(p) {
   }
 }
 
-module.exports = { TelegramDrive, friendly, channelGone };
+module.exports = { TelegramDrive, friendly, channelGone, _enc: { encKeyFrom, encCheck, ctrAt, cryptPart, PART_SIZE } };

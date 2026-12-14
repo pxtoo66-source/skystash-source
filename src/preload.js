@@ -10,6 +10,7 @@ const CHANNELS = [
   'upload:pick', 'upload:paths', 'transfer:cancel',
   'download:files', 'download:folder',
   'window:mode',
+  'enc:set', 'enc:on',
 ];
 
 contextBridge.exposeInMainWorld('api', {

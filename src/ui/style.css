@@ -282,6 +282,8 @@ body.compact .card {
   transition: width .3s ease;
 }
 
+.news { margin: 4px 0 0; padding-left: 20px; line-height: 1.7; }
+
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
   background: var(--raised); color: var(--text); border: 1px solid var(--line);
