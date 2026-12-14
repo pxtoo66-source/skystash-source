@@ -372,24 +372,110 @@ function visible() {
   };
 }
 
+// Which folders are open in the side list. Remembered between runs.
+const treeOpen = new Set();
+try {
+  for (const p of JSON.parse(localStorage.getItem('treeOpen') || '[]')) treeOpen.add(p);
+} catch {}
+function setTreeOpen(p, open) {
+  if (open) treeOpen.add(p);
+  else treeOpen.delete(p);
+  try {
+    localStorage.setItem('treeOpen', JSON.stringify([...treeOpen]));
+  } catch {}
+}
+
+// ---------- drag and drop inside the drive ----------
+
+let dragKeys = null; // the rows being dragged
+
+async function moveKeys(keys, dest) {
+  const ids = keys.filter((k) => k[0] === 'f').map((k) => Number(k.slice(2)));
+  const folders = keys.filter((k) => k[0] === 'd').map((k) => k.slice(2));
+  if (folders.some((f) => dest === f || dest.startsWith(f + '/'))) return toast('A folder cannot be put inside itself.');
+  let err = null;
+  let moved = 0;
+  for (const id of ids) {
+    const file = view.files.find((f) => f.id === id);
+    if (!file || file.folder === dest) continue;
+    err = await run('drive:updateFile', id, { folder: dest });
+    if (err) break;
+    moved++;
+  }
+  for (const f of err ? [] : folders) {
+    const to = join(dest, baseName(f));
+    if (to === f || !view.folders.includes(f)) continue;
+    if (view.folders.includes(to)) { err = '"' + baseName(f) + '" already exists there.'; break; }
+    err = await run('drive:moveFolder', f, to);
+    if (err) break;
+    moved++;
+  }
+  view.selected.clear();
+  render();
+  if (err) toast(err);
+  else if (moved) toast('Moved ' + moved + ' item' + (moved === 1 ? '' : 's') + ' to ' + (dest === '/' ? 'My Drive' : baseName(dest)));
+}
+
+// Makes `el` a place where dragged rows can be dropped to move them into `folder`.
+function dropTarget(el, folder) {
+  const fits = () => dragKeys && !dragKeys.includes('d:' + folder);
+  el.addEventListener('dragover', (e) => {
+    if (!fits()) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    el.classList.add('drop-into');
+  });
+  el.addEventListener('dragleave', () => el.classList.remove('drop-into'));
+  el.addEventListener('drop', (e) => {
+    el.classList.remove('drop-into');
+    if (!fits()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const keys = dragKeys;
+    dragKeys = null;
+    moveKeys(keys, folder);
+  });
+  return el;
+}
+
 function render() {
   // breadcrumbs
-  const crumbs = [h('button', { onclick: () => go('/') }, 'My Drive')];
+  const crumbs = [dropTarget(h('button', { onclick: () => go('/') }, 'My Drive'), '/')];
   let acc = '';
   for (const part of view.cwd.split('/').filter(Boolean)) {
     acc += '/' + part;
     const target = acc;
-    crumbs.push(h('span', {}, '›'), h('button', { onclick: () => go(target) }, part));
+    crumbs.push(h('span', {}, '›'), dropTarget(h('button', { onclick: () => go(target) }, part), target));
   }
   $('crumbs').replaceChildren(...crumbs);
 
   // folder tree
-  const tree = [h('button', { class: view.cwd === '/' ? 'on' : '', onclick: () => go('/') }, 'My Drive')];
+  const tree = [dropTarget(h('button', { class: view.cwd === '/' ? 'on' : '', onclick: () => go('/') }, 'My Drive'), '/')];
+  // Like Windows Explorer: a folder with folders inside has an arrow. The
+  // arrow opens and closes it; the name goes into it. Closed by default.
+  const parents = new Set(view.folders.map(parentOf));
+  for (let up = parentOf(view.cwd); view.cwd !== '/' && up !== '/'; up = parentOf(up)) treeOpen.add(up); // keep the current folder in sight
   for (const p of view.folders) {
+    let shown = true;
+    for (let up = parentOf(p); up !== '/'; up = parentOf(up)) if (!treeOpen.has(up)) shown = false;
+    if (!shown) continue;
     const depth = p.split('/').length - 1;
-    const b = h('button', { class: view.cwd === p ? 'on' : '', title: p, onclick: () => go(p) }, baseName(p));
-    b.style.paddingLeft = 8 + depth * 14 + 'px';
-    tree.push(b);
+    const open = treeOpen.has(p);
+    const arrow = h('span', {
+      class: 'chev' + (parents.has(p) ? (open ? ' open' : '') : ' none'),
+      title: open ? 'Close' : 'Open',
+      onclick: (e) => {
+        e.stopPropagation();
+        setTreeOpen(p, !open);
+        // closing a folder you are inside of steps out to it
+        if (open && view.cwd.startsWith(p + '/')) go(p);
+        else render();
+      },
+    }, '\u203A');
+    const b = h('button', { class: view.cwd === p ? 'on' : '', title: p, onclick: () => go(p), ondblclick: () => { if (parents.has(p)) { setTreeOpen(p, !treeOpen.has(p)); render(); } } },
+      arrow, h('span', { class: 'tree-name' }, baseName(p)));
+    b.style.paddingLeft = 4 + (depth - 1) * 14 + 'px';
+    tree.push(dropTarget(b, p));
   }
   $('tree').replaceChildren(...tree);
 
@@ -410,7 +496,8 @@ function render() {
       render();
     });
     const props = {
-      class: (grid ? 'tile' : 'item') + (view.selected.has(key) ? ' sel' : ''),
+      'data-key': key,
+      class: (grid ? 'tile' : 'item') + (view.selected.has(key) ? ' sel' : '') + (clip && clip.mode === 'cut' && clip.keys.includes(key) ? ' cut' : ''),
       onclick: (e) => {
         if (!e.ctrlKey && !e.metaKey) view.selected.clear();
         if (view.selected.has(key)) view.selected.delete(key);
@@ -418,6 +505,14 @@ function render() {
         render();
       },
       ondblclick: open,
+      // drag a row (or everything selected) onto a folder to move it there
+      draggable: 'true',
+      ondragstart: (e) => {
+        dragKeys = view.selected.has(key) ? [...view.selected] : [key];
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', name);
+      },
+      ondragend: () => { dragKeys = null; },
     };
     if (grid) {
       return h('div', props,
@@ -433,7 +528,7 @@ function render() {
       h('div', { class: 'num' }, date));
   };
   for (const p of folders) {
-    rows.push(row('d:' + p, folderIcon(), baseName(p), view.query ? parentOf(p) : '', '', '', () => go(p)));
+    rows.push(dropTarget(row('d:' + p, folderIcon(), baseName(p), view.query ? parentOf(p) : '', '', '', () => go(p)), p));
   }
   files
     .slice()
@@ -464,6 +559,147 @@ function render() {
   $('bulk').hidden = n === 0;
   $('bulk-count').textContent = `${n} selected`;
   $('bulk').querySelector('[data-act=rename]').hidden = n !== 1;
+}
+
+// ---------- copy, cut, paste and the right-click menu ----------
+
+// What was copied or cut inside the drive: { mode: 'copy' | 'cut', keys }.
+let clip = null;
+
+function setClip(mode) {
+  if (!view.selected.size) return;
+  clip = { mode, keys: [...view.selected] };
+  const n = clip.keys.length;
+  toast((mode === 'cut' ? 'Cut ' : 'Copied ') + n + ' item' + (n === 1 ? '' : 's') + '. Open a folder and paste.');
+  render();
+}
+
+async function paste() {
+  if (!clip) return;
+  const ids = clip.keys.filter((k) => k[0] === 'f').map((k) => Number(k.slice(2))).filter((id) => view.files.some((f) => f.id === id));
+  const folders = clip.keys.filter((k) => k[0] === 'd').map((k) => k.slice(2)).filter((p) => view.folders.includes(p));
+  const dest = view.cwd;
+  if (folders.some((f) => dest === f || dest.startsWith(f + '/'))) return toast('A folder cannot be put inside itself.');
+  let err = null;
+  if (clip.mode === 'copy') {
+    toast('Copying...');
+    err = await run('drive:copy', ids, folders, dest);
+  } else {
+    for (const id of ids) {
+      err = await run('drive:updateFile', id, { folder: dest });
+      if (err) break;
+    }
+    for (const f of err ? [] : folders) {
+      const to = join(dest, baseName(f));
+      if (to === f) continue;
+      if (view.folders.includes(to)) { err = '"' + baseName(f) + '" already exists here.'; break; }
+      err = await run('drive:moveFolder', f, to);
+      if (err) break;
+    }
+    if (!err) clip = null; // a cut is used up once it is pasted
+  }
+  view.selected.clear();
+  render();
+  toast(err || 'Pasted');
+}
+
+function selectAll() {
+  const { folders, files } = visible();
+  folders.forEach((p) => view.selected.add('d:' + p));
+  files.forEach((f) => view.selected.add('f:' + f.id));
+  render();
+}
+
+function hideMenu() {
+  $('ctx').hidden = true;
+}
+
+// items: [label, action, { danger, disabled }] or null for a line.
+function showMenu(x, y, items) {
+  const menu = $('ctx');
+  menu.replaceChildren(...items.map((it) => {
+    if (!it) return h('div', { class: 'ctx-line' });
+    const [label, action, opt = {}] = it;
+    const b = h('button', { type: 'button', role: 'menuitem', class: opt.danger ? 'danger' : '' }, label);
+    if (opt.disabled) b.disabled = true;
+    b.onclick = () => { hideMenu(); action(); };
+    return b;
+  }));
+  menu.hidden = false;
+  // keep it inside the window
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 6)) + 'px';
+  menu.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 6)) + 'px';
+}
+
+function openMenu(e) {
+  if ($('drive').hidden || !$('modal').hidden) return;
+  e.preventDefault();
+  const rowEl = e.target.closest('[data-key]');
+  const n = clip ? clip.keys.length : 0;
+  const pasteItem = ['Paste' + (n ? ' (' + n + ')' : ''), paste, { disabled: !clip }];
+  if (rowEl) {
+    const key = rowEl.getAttribute('data-key');
+    if (!view.selected.has(key)) {
+      view.selected.clear();
+      view.selected.add(key);
+      render();
+    }
+    const one = view.selected.size === 1;
+    const folder = one && key[0] === 'd';
+    showMenu(e.clientX, e.clientY, [
+      folder ? ['Open', () => go(key.slice(2))] : null,
+      ['Download', () => bulk('download')],
+      null,
+      ['Copy', () => setClip('copy')],
+      ['Cut', () => setClip('cut')],
+      folder ? ['Paste into this folder' + (n ? ' (' + n + ')' : ''), () => { go(key.slice(2)); paste(); }, { disabled: !clip }] : null,
+      null,
+      ['Rename', () => bulk('rename'), { disabled: !one }],
+      ['Move to...', () => bulk('move')],
+      null,
+      ['Delete', () => bulk('delete'), { danger: true }],
+    ].filter((it, i, a) => it || (i > 0 && a[i - 1])));
+  } else {
+    showMenu(e.clientX, e.clientY, [
+      ['New folder', () => $('btn-mkdir').click()],
+      ['Upload files', () => $('btn-upload').click()],
+      null,
+      pasteItem,
+      ['Select all', selectAll],
+      null,
+      ['Refresh', () => $('btn-refresh').click()],
+    ]);
+  }
+}
+document.querySelector('.main').addEventListener('contextmenu', openMenu);
+document.addEventListener('click', hideMenu);
+document.addEventListener('scroll', hideMenu, true);
+window.addEventListener('blur', hideMenu);
+window.addEventListener('resize', hideMenu);
+
+// Speed limits (Settings).
+function fmtLimit(kb) {
+  return kb ? (kb >= 1024 ? (kb / 1024).toFixed(kb % 1024 ? 1 : 0) + ' MB/s' : kb + ' KB/s') : 'no limit';
+}
+async function speedLimits() {
+  const res = await call('limits:get');
+  if (!res.ok) return toast(res.error);
+  await modal({
+    title: 'Speed limit',
+    text: 'In KB per second. 1024 is 1 MB/s. Type 0 for no limit.',
+    fields: [
+      { name: 'up', label: 'Upload limit (KB/s)', value: String(res.limits.up) },
+      { name: 'down', label: 'Download limit (KB/s)', value: String(res.limits.down) },
+    ],
+    ok: 'Save',
+    onSubmit: async ({ up, down }) => {
+      const r = await call('limits:set', { up: up.trim() || 0, down: down.trim() || 0 });
+      if (!r.ok) return r.error;
+      toast('Upload: ' + fmtLimit(r.limits.up) + '. Download: ' + fmtLimit(r.limits.down) + '.');
+      return null;
+    },
+  });
 }
 
 function selection() {
@@ -575,15 +811,27 @@ async function bulk(act) {
 // ---------- transfers ----------
 
 const transfers = new Map();
+// The round button at the bottom right shows and hides the list. The choice is remembered.
+let transfersShown = true;
+try {
+  transfersShown = localStorage.getItem('transfersShown') !== '0';
+} catch {}
 
 function renderTransfers() {
   const all = [...transfers.values()];
-  $('transfers').hidden = all.length === 0;
+  $('transfers').hidden = !transfersShown;
   const running = (t) => t.status === 'active' || t.status === 'queued' || t.status === 'waiting';
   const active = all.filter(running).length;
+  const pausedCount = all.filter((t) => t.status === 'paused').length;
   const offline = all.some((t) => t.status === 'waiting');
+  $('transfers-toggle').classList.toggle('on', transfersShown);
+  $('transfers-toggle').classList.toggle('busy', active > 0);
+  $('transfers-badge').hidden = active === 0;
+  $('transfers-badge').textContent = active > 99 ? '99+' : String(active);
   $('transfers-title').textContent = offline ? 'Waiting for internet...'
-    : active ? `${active} transfer${active === 1 ? '' : 's'} in progress` : 'Transfers finished';
+    : !all.length ? 'No uploads or downloads'
+    : active ? `${active} transfer${active === 1 ? '' : 's'} in progress`
+    : pausedCount ? `${pausedCount} transfer${pausedCount === 1 ? '' : 's'} paused` : 'Transfers finished';
   $('transfers-list').replaceChildren(
     ...all.reverse().map((t) => {
       const pct = Math.round(t.progress * 100) + '%';
@@ -592,15 +840,25 @@ function renderTransfers() {
         t.status === 'error' ? t.error
         : t.status === 'done' ? (t.kind === 'download' ? 'Downloaded' : 'Uploaded')
         : t.status === 'cancelled' ? 'Cancelled'
+        : t.status === 'paused' ? (t.progress > 0 ? `Paused at ${pct}` : 'Paused')
         : t.status === 'waiting' ? `No internet, continues from ${pct}`
         : t.status === 'queued' ? 'Waiting'
         : t.status === 'active' && speed ? `${pct} · ${speed}`
         : pct;
+      // The size under the bar: how much is done out of the whole file.
+      const part = t.progress > 0 && t.progress < 1 && (t.status === 'active' || t.status === 'paused' || t.status === 'waiting');
+      const sizeText = !t.size ? '' : part ? fmtSize(t.progress * t.size) + ' of ' + fmtSize(t.size) : fmtSize(t.size);
       const bar = h('i');
       bar.style.width = (t.status === 'done' || t.status === 'error' ? 100 : t.progress * 100) + '%';
       // Uploads can be cancelled at any point; downloads only while queued.
-      const stoppable = t.status === 'queued' || (t.kind === 'upload' && running(t));
+      const stoppable = t.status === 'queued' || t.status === 'paused' || running(t);
       const side = [h('span', { title: label }, label)];
+      // Pause: any transfer still waiting, and an upload at any point. Resume: a paused one.
+      if (t.status === 'paused') {
+        side.push(h('button', { class: 'tr-x tr-go', title: 'Resume', 'aria-label': 'Resume ' + t.name, onclick: () => run('transfer:resume', t.tid) }, '\u25B6'));
+      } else if (t.status === 'queued' || (t.kind === 'upload' && running(t))) {
+        side.push(h('button', { class: 'tr-x tr-go', title: 'Pause', 'aria-label': 'Pause ' + t.name, onclick: () => run('transfer:pause', t.tid) }, '\u23F8'));
+      }
       if (stoppable) {
         side.push(h('button', {
           class: 'tr-x', title: 'Cancel', 'aria-label': 'Cancel ' + t.name,
@@ -609,7 +867,8 @@ function renderTransfers() {
       }
       return h('div', { class: 'tr ' + t.status },
         h('div', { class: 'line' }, h('span', { title: t.name }, (t.kind === 'download' ? '↓ ' : '↑ ') + t.name), ...side),
-        h('div', { class: 'bar' }, bar));
+        h('div', { class: 'bar' }, bar),
+        sizeText ? h('div', { class: 'tr-size' }, sizeText) : '');
     })
   );
 }
@@ -750,6 +1009,169 @@ async function encryptionSetting() {
   });
 }
 
+// Settings -> Connect an AI tool. Claude gets a one-click button; every
+// linked tool is listed with a Remove button; other tools get the address.
+async function openConnect() {
+  const res = await call('mcp:info');
+  if (!res.ok) return toast(res.error);
+  const draw = (m) => {
+    $('modal-title').textContent = 'Connect an AI tool';
+    $('modal-text').textContent = '';
+    $('modal-error').textContent = m.error || '';
+    $('modal-ok').hidden = true;
+    $('modal-cancel').textContent = 'Close';
+    const change = async (channel, done, ...args) => {
+      $('modal-error').textContent = '';
+      const r = await call(channel, ...args);
+      if (!r.ok) return ($('modal-error').textContent = r.error);
+      draw(r.mcp);
+      if (done) toast(done);
+    };
+    const title = (text) => h('div', { class: 'set-head' }, text);
+    const rows = [];
+    rows.push(h('div', { class: 'set-note' },
+      'Let an AI coding tool on this computer save your projects to SkyStash. It can save, list and restore projects. It cannot delete anything, and it only works while SkyStash is open and unlocked.'));
+
+    // One click for each tool SkyStash knows.
+    rows.push(title('Connect with one click'));
+    for (const t of m.tools) {
+      if (t.linked) {
+        rows.push(h('div', { class: 'linked-row' },
+          h('div', {}, h('div', { class: 'set-label ok' }, t.label + ' is connected'),
+            h('div', { class: 'set-desc' }, 'Start a new session in ' + t.label + ', then say: save this project to SkyStash')),
+          h('button', { type: 'button', onclick: () => change('mcp:unlink', t.label + ' is disconnected', (m.linked.find((g) => g.name === t.grant) || {}).at) }, 'Disconnect')));
+      } else if (t.found) {
+        rows.push(settingRow('Connect ' + t.label, t.desc,
+          () => change('mcp:connectTool', t.label + ' is connected. Start a new session in it to use it.', t.id)));
+      } else {
+        rows.push(h('div', { class: 'linked-row off' },
+          h('div', {}, h('div', { class: 'set-label' }, t.label), h('div', { class: 'set-desc' }, 'Not found on this computer'))));
+      }
+    }
+
+    // Saving by itself.
+    rows.push(title('Save by itself'));
+    if (m.rule.found) {
+      rows.push(settingRow(
+        m.rule.on ? 'Claude saves when it finishes: On' : 'Claude saves when it finishes: Off',
+        m.rule.on ? 'Claude backs up the project to SkyStash after each piece of work. Click to turn off.' : 'Adds one rule to Claude\'s own instructions. Click to turn on.',
+        () => change('mcp:rule', m.rule.on ? 'Claude no longer saves by itself' : 'Claude will save when it finishes', !m.rule.on)));
+    }
+    {
+      const area = h('textarea', { class: 'copy-box', readonly: true, rows: 3, spellcheck: 'false' });
+      area.value = m.rule.text;
+      const copy = h('button', { type: 'button', class: 'copy-btn', onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(m.rule.text);
+        } catch {
+          area.select();
+          document.execCommand('copy');
+        }
+        toast('Copied');
+      } }, 'Copy');
+      rows.push(h('div', { class: 'copy-wrap' }, h('div', { class: 'set-desc' }, 'For other tools: paste this into the tool\'s rules or custom instructions'), area, copy));
+    }
+
+    // Everything that is linked right now.
+    rows.push(title('Linked tools'));
+    if (m.linked.length) {
+      for (const g of m.linked) {
+        rows.push(h('div', { class: 'linked-row' },
+          h('div', {}, h('div', { class: 'set-label' }, g.name), h('div', { class: 'set-desc' }, 'Linked ' + fmtDate(g.at))),
+          h('button', { type: 'button', onclick: () => change('mcp:unlink', g.name + ' was removed', g.at) }, 'Remove')));
+      }
+    } else {
+      rows.push(h('div', { class: 'set-note' }, 'No tool is linked yet.'));
+    }
+
+    // Other tools: the address, and Allow / Deny when they ask.
+    rows.push(title('Other AI tools'));
+    rows.push(settingRow(
+      m.on ? 'AI connector: On' : 'AI connector: Off',
+      m.on ? (m.running ? 'Listening on this computer only. Click to turn off.' : 'Could not start. See the message below.') : 'Click to turn on',
+      () => change('mcp:set', '', !m.on)));
+    if (m.on) {
+      const box = (label, value) => {
+        const area = h('textarea', { class: 'copy-box', readonly: true, rows: value.length > 60 ? 2 : 1, spellcheck: 'false' });
+        area.value = value;
+        const copy = h('button', { type: 'button', class: 'copy-btn', onclick: async () => {
+          try {
+            await navigator.clipboard.writeText(value);
+          } catch {
+            area.select();
+            document.execCommand('copy');
+          }
+          toast('Copied');
+        } }, 'Copy');
+        return h('div', { class: 'copy-wrap' }, h('div', { class: 'set-desc' }, label), area, copy);
+      };
+      rows.push(box('Add this address in the tool as an MCP server (HTTP)', m.url));
+      rows.push(h('div', { class: 'set-note' }, 'When the tool asks to sign in, SkyStash shows an Allow / Deny box. Click Allow and it appears under Linked tools.'));
+      rows.push(box('For a tool that cannot ask: send this header instead', 'Authorization: Bearer ' + m.token));
+    }
+    rows.push(h('div', { class: 'set-note' },
+      'Projects are stored as they are, in a folder named after the AI tool. Dependency folders, .gitignore entries and .env files are left out. Keep other secrets out of projects you save.'));
+    if (m.linked.length) rows.push(settingRow('Unlink all tools', 'Every linked tool stops working until you link it again', () => change('mcp:newToken', 'All tools were unlinked')));
+    $('modal-body').replaceChildren(...rows);
+    $('modal-cancel').onclick = closeSettings;
+    $('modal-form').onsubmit = (e) => { e.preventDefault(); closeSettings(); };
+    $('modal').hidden = false;
+  };
+  draw(res.mcp);
+}
+
+// The Projects page: every project an AI tool saved, with Restore, and the
+// older versions kept for it.
+function fmtStamp(stamp) {
+  const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d)\.(\d\d)\.(\d\d)$/.exec(stamp);
+  if (!m) return stamp;
+  return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+async function openProjects() {
+  const res = await call('projects:list');
+  if (!res.ok) return toast(res.error);
+  const shown = new Set(); // projects whose history is open
+  const restore = async (p, stamp) => {
+    $('modal-error').textContent = '';
+    const r = await call('projects:restore', p.folder, stamp || null);
+    if (!r.ok) return ($('modal-error').textContent = r.error);
+    if (r.dir) toast('Restoring ' + r.files + ' file' + (r.files === 1 ? '' : 's') + ' into ' + r.dir);
+  };
+  const draw = () => {
+    $('modal-title').textContent = 'Projects';
+    $('modal-text').textContent = '';
+    $('modal-error').textContent = '';
+    $('modal-ok').hidden = true;
+    $('modal-cancel').textContent = 'Close';
+    const rows = [];
+    if (!res.projects.length) {
+      rows.push(h('div', { class: 'set-note' }, 'No projects yet. Connect an AI tool in Settings, then tell it: save this project to SkyStash.'));
+    }
+    for (const p of res.projects) {
+      const n = p.versions.length;
+      rows.push(h('div', { class: 'project' },
+        h('div', { class: 'project-top' },
+          h('div', { class: 'project-info' },
+            h('div', { class: 'set-label' }, p.name),
+            h('div', { class: 'set-desc' }, p.top + ' \u00B7 ' + p.files + ' file' + (p.files === 1 ? '' : 's') + ' \u00B7 ' + fmtSize(p.size) + ' \u00B7 saved ' + fmtDate(p.last))),
+          h('button', { type: 'button', onclick: () => { closeSettings(); go(p.folder); } }, 'Open'),
+          h('button', { type: 'button', class: 'primary', onclick: () => restore(p) }, 'Restore')),
+        n ? h('button', { type: 'button', class: 'link', onclick: () => { if (shown.has(p.folder)) shown.delete(p.folder); else shown.add(p.folder); draw(); } },
+          (shown.has(p.folder) ? 'Hide' : 'Show') + ' older versions (' + n + ')') : h('div', { class: 'set-desc' }, 'No older versions yet'),
+        ...(shown.has(p.folder) ? p.versions.map((v) => h('div', { class: 'version' },
+          h('div', {}, h('div', {}, 'Before the save of ' + fmtStamp(v.stamp)), h('div', { class: 'set-desc' }, v.files + ' file' + (v.files === 1 ? '' : 's') + ' changed in that save')),
+          h('button', { type: 'button', onclick: () => restore(p, v.stamp) }, 'Restore'))) : [])));
+    }
+    if (res.projects.length) rows.push(h('div', { class: 'set-note' }, 'Restore asks where to put the project and never overwrites a folder that has files. The last 5 versions of each project are kept.'));
+    $('modal-body').replaceChildren(...rows);
+    $('modal-cancel').onclick = closeSettings;
+    $('modal-form').onsubmit = (e) => { e.preventDefault(); closeSettings(); };
+    $('modal').hidden = false;
+  };
+  draw();
+}
+$('btn-projects').onclick = openProjects;
+
 function closeSettings() {
   $('modal').hidden = true;
   $('modal-ok').hidden = false;
@@ -785,6 +1207,19 @@ function openSettings() {
       ? (enc.on ? 'New uploads are encrypted with your passphrase. Click to turn off.' : 'Click to encrypt new uploads again.')
       : (enc.used ? 'Enter your passphrase to open your encrypted files' : 'Scramble files on this computer before they are uploaded'),
     () => { closeSettings(); encryptionSetting(); }));
+  const limitRow = settingRow('Speed limit', 'Limit how fast uploads and downloads go', () => { closeSettings(); speedLimits(); });
+  rows.push(limitRow);
+  call('limits:get').then((r) => {
+    if (r.ok) limitRow.querySelector('.set-desc').textContent = 'Upload: ' + fmtLimit(r.limits.up) + ' \u00B7 Download: ' + fmtLimit(r.limits.down);
+  });
+  const aiRow = settingRow('Connect an AI tool', 'Let Claude Code and other AI tools save your projects here', () => { closeSettings(); openConnect(); });
+  rows.push(aiRow);
+  // Say on the row itself which tools are linked.
+  call('mcp:info').then((r) => {
+    if (!r.ok) return;
+    const names = r.mcp.linked.map((g) => g.name);
+    aiRow.querySelector('.set-desc').textContent = names.length ? 'Linked: ' + names.join(', ') : 'Nothing linked yet. Let Claude and other AI tools save your projects here.';
+  });
   rows.push(settingRow('Lock now', 'Hide your files until the password is entered again', () => { closeSettings(); lockNow(); }));
   if (acct.owner) {
     rows.push(settingRow('API keys (owner)', 'Replace this app’s Telegram developer keys', () => { closeSettings(); editKeys(); }));
@@ -807,6 +1242,14 @@ $('search').addEventListener('input', (e) => {
   view.selected.clear();
   render();
 });
+$('transfers-toggle').onclick = () => {
+  transfersShown = !transfersShown;
+  try {
+    localStorage.setItem('transfersShown', transfersShown ? '1' : '0');
+  } catch {}
+  renderTransfers();
+};
+renderTransfers();
 $('transfers-clear').onclick = () => {
   for (const [tid, t] of transfers) {
     if (t.status === 'done' || t.status === 'error' || t.status === 'cancelled') transfers.delete(tid);
@@ -815,15 +1258,17 @@ $('transfers-clear').onclick = () => {
 };
 $('list').addEventListener('keydown', (e) => {
   if (e.key === 'Delete' && view.selected.size) bulk('delete');
-  if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
+  const mod = e.ctrlKey || e.metaKey;
+  if (e.key === 'a' && mod) {
     e.preventDefault();
-    const { folders, files } = visible();
-    folders.forEach((p) => view.selected.add('d:' + p));
-    files.forEach((f) => view.selected.add('f:' + f.id));
-    render();
+    selectAll();
   }
+  if (e.key === 'c' && mod) setClip('copy');
+  if (e.key === 'x' && mod) setClip('cut');
+  if (e.key === 'v' && mod) paste();
 });
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') hideMenu();
   if (e.key === 'Escape' && !$('modal').hidden) $('modal-cancel').click();
 });
 

@@ -12,6 +12,7 @@ const path = require('path');
 const { pipeline } = require('stream/promises');
 const bigInt = require('big-integer');
 const { TelegramClient, Api } = require('telegram');
+const { LAYER } = require('telegram/tl/AllTLObjects');
 const { StringSession } = require('telegram/sessions');
 const { CustomFile } = require('telegram/client/uploads');
 
@@ -117,6 +118,8 @@ function fileMeta(e, folder, name) {
   const meta = { td: 1, p: folder, n: name };
   if (e.group) { meta.g = e.group; meta.i = e.partIndex; meta.c = e.partCount; meta.s = e.totalSize; }
   if (e.enc) { meta.e = 1; meta.es = e.enc.s; meta.ec = e.enc.c; meta.ev = e.enc.v; }
+  if (e.mtime) meta.m = Math.round(e.mtime); // when the original was last changed
+  if (e.stamp) meta.v = e.stamp; // the project save that stored it
   return meta;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -151,6 +154,82 @@ function isInside(folder, candidate) {
   return candidate === folder || candidate.startsWith(folder === '/' ? '/' : folder + '/');
 }
 
+// ---------- saving a whole project ----------
+
+// Never worth storing: they are rebuilt or re-downloaded from the project itself.
+const SKIP_DIRS = new Set(['node_modules', '.git', '.hg', '.svn', '.venv', 'venv', '__pycache__', '.next', '.nuxt', '.gradle', '.idea', '.vs', '.cache']);
+// Files that usually hold passwords and keys. Examples of them are fine.
+const SECRET_FILE = /^\.env(\..+)?$/i;
+const SECRET_EXAMPLE = /\.(example|sample|template|dist)$/i;
+const PROJECT_FILE_LIMIT = 3000;
+// Downloads ask Telegram for this many parts of this size at the same time.
+const DL_PART = (Number(process.env.SKYSTASH_DL_KB) || 1024) * 1024;
+const DL_WORKERS = Number(process.env.SKYSTASH_DL_WORKERS) || 4;
+// Big files come down over this many extra connections side by side.
+const DL_CONNS = Number(process.env.SKYSTASH_DL_CONNS) || 8;
+const DL_MANY_FROM = 8 * 1024 * 1024;
+const DL_DEBUG = !!process.env.SKYSTASH_DEBUG; // development only: time every part
+// Older copies of changed project files live in /<tool>/_history/<project>/<time of the save>/...
+const HISTORY_DIR = '_history';
+const HISTORY_KEEP = 5; // versions kept per project
+const AI_FOLDERS = new Set(['Claude', 'Cursor', 'VS Code', 'ChatGPT', 'Gemini', 'Copilot', 'Windsurf', 'AI']);
+// A save's time as text that sorts by date and is fine as a folder name.
+function makeStamp(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.${p(d.getSeconds())}`;
+}
+
+// Reads the patterns of a .gitignore file. Covers the common forms: names,
+// folders/, *.ext, path/with/slashes, ** and !negation. Later lines win.
+function gitignoreRules(text) {
+  const rules = [];
+  for (let line of String(text).split(/\r?\n/)) {
+    line = line.trim();
+    if (!line || line.startsWith('#')) continue;
+    const neg = line.startsWith('!');
+    if (neg) line = line.slice(1);
+    const dirOnly = line.endsWith('/');
+    if (dirOnly) line = line.slice(0, -1);
+    const anchored = line.includes('/');
+    if (line.startsWith('/')) line = line.slice(1);
+    if (!line) continue;
+    let re = '';
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === '*') {
+        if (line[i + 1] === '*') {
+          i++;
+          if (line[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
+        } else re += '[^/]*';
+      } else if (c === '?') re += '[^/]';
+      else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+    try {
+      rules.push({ neg, dirOnly, re: new RegExp((anchored ? '^' : '(?:^|/)') + re + '$') });
+    } catch {}
+  }
+  return rules;
+}
+
+// Returns (relativePath, isDirectory) => true when that entry is left out.
+function projectIgnore(root) {
+  let rules = [];
+  try {
+    rules = gitignoreRules(fs.readFileSync(path.join(root, '.gitignore'), 'utf8'));
+  } catch {}
+  return (rel, isDir) => {
+    const base = rel.slice(rel.lastIndexOf('/') + 1);
+    if (isDir && SKIP_DIRS.has(base)) return true;
+    if (!isDir && SECRET_FILE.test(base) && !SECRET_EXAMPLE.test(base)) return true;
+    let out = false;
+    for (const r of rules) {
+      if (r.dirOnly && !isDir) continue;
+      if (r.re.test(rel)) out = !r.neg;
+    }
+    return out;
+  };
+}
+
 function deferred() {
   let resolve;
   let reject;
@@ -170,6 +249,7 @@ class TelegramDrive {
     this.items = new Map(); // message id -> entry
     this.pending = null; // login prompt waiting for the user
     this.queue = [];
+    this.paused = []; // transfers the user paused; they wait here until resumed
     this.running = false;
     this.nextTransfer = 1;
   }
@@ -185,7 +265,7 @@ class TelegramDrive {
       deviceModel: 'SkyStash Desktop',
       appVersion: '0.1.0',
     });
-    client.setLogLevel('error');
+    client.setLogLevel(process.env.SKYSTASH_DEBUG ? 'info' : 'error');
     client.setParseMode(undefined); // captions are JSON, never markdown
     this.client = client;
     return client;
@@ -240,6 +320,7 @@ class TelegramDrive {
   }
 
   async disconnect() {
+    this._dlClose();
     this._cancelLogin();
     clearTimeout(this.persistTimer);
     this._connect = null;
@@ -482,6 +563,8 @@ class TelegramDrive {
       }
       // Encrypted before upload: salt, key check and starting counter.
       if (meta && meta.e === 1 && meta.es && meta.ec && meta.ev) e.enc = { s: meta.es, c: meta.ec, v: meta.ev };
+      if (meta && meta.m) e.mtime = Number(meta.m);
+      if (meta && meta.v) e.stamp = String(meta.v);
       return e;
     }
     if (meta && meta.d) {
@@ -696,6 +779,107 @@ class TelegramDrive {
     return this.snapshot();
   }
 
+  // Copies files (and folders with everything in them) into `dest`. Nothing is
+  // uploaded again: Telegram is asked to send the stored file once more.
+  async copyItems(ids, folders, dest) {
+    dest = normFolder(dest);
+    await this._up();
+    const taken = (folder, name) => this._logical().some((f) => f.folder === folder && f.name === name);
+    const freeName = (folder, name) => {
+      if (!taken(folder, name)) return name;
+      const ext = path.extname(name);
+      const stem = name.slice(0, name.length - ext.length);
+      for (let i = 1; ; i++) {
+        const n = `${stem} (copy${i > 1 ? ' ' + i : ''})${ext}`;
+        if (!taken(folder, n)) return n;
+      }
+    };
+    const copyFile = async (f, folder) => {
+      const name = freeName(folder, f.name);
+      const group = f.split ? crypto.randomBytes(8).toString('hex') : undefined;
+      const msgs = await this.client.getMessages(this.peer, { ids: f.partIds });
+      for (const msg of msgs) {
+        const e = msg && this.items.get(msg.id);
+        if (!msg || !msg.media || !e) throw new Error('That file no longer exists.');
+        const meta = fileMeta({ ...e, group, stamp: undefined }, folder, name);
+        const sent = await this.client.sendFile(this.peer, { file: msg.media, caption: JSON.stringify(meta), forceDocument: true });
+        const ne = this._entry(sent);
+        if (ne) this.items.set(ne.id, ne);
+      }
+    };
+    const files = this._logical();
+    for (const id of ids) {
+      const f = files.find((x) => x.id === id);
+      if (f) await copyFile(f, dest);
+    }
+    for (const from of folders.map(normFolder)) {
+      if (from === '/') continue;
+      if (isInside(from, dest)) throw new Error('A folder cannot be copied into itself.');
+      const base = path.posix.basename(from);
+      const all = this.snapshot().folders;
+      let to = joinFolder(dest, base);
+      for (let i = 1; all.includes(to); i++) to = joinFolder(dest, `${base} (copy${i > 1 ? ' ' + i : ''})`);
+      const inside = files.filter((f) => isInside(from, f.folder));
+      if (!inside.length) {
+        const msg = await this.client.sendMessage(this.peer, { message: JSON.stringify({ td: 1, d: to }) });
+        this.items.set(msg.id, { id: msg.id, type: 'folder', path: to, date: Date.now() });
+      }
+      for (const f of inside) await copyFile(f, normFolder(to + f.folder.slice(from.length)));
+    }
+    this.persist();
+    return this.snapshot();
+  }
+
+  // ---------- speed limits ----------
+
+  // In KB per second; 0 means no limit.
+  limits() {
+    const l = this.vault.get('limits') || {};
+    return { up: Math.max(0, Number(l.up) || 0), down: Math.max(0, Number(l.down) || 0) };
+  }
+
+  setLimits({ up, down }) {
+    const clean = (v) => {
+      const n = Math.floor(Number(v));
+      if (!Number.isFinite(n) || n < 0) throw new Error('Type a number, or 0 for no limit.');
+      if (n > 0 && n < 16) throw new Error('The smallest limit is 16 KB/s.');
+      return Math.min(n, 10000000);
+    };
+    this.vault.set({ limits: { up: clean(up), down: clean(down) } });
+    this.pace = { up: 0, down: 0 };
+  }
+
+  // Holds a transfer back so that `bytes` more keep it within the limit.
+  // Every caller books the next free slot, so parallel parts share one limit.
+  async _pace(kind, bytes, job) {
+    const rate = this.limits()[kind] * 1024;
+    if (!rate) return;
+    if (!this.pace) this.pace = { up: 0, down: 0 };
+    const now = Date.now();
+    const start = Math.max(now, this.pace[kind]);
+    this.pace[kind] = start + (bytes / rate) * 1000;
+    let wait = start - now;
+    while (wait > 0) {
+      if (job && (job.cancelled || job.pausing)) return;
+      const step = Math.min(wait, 250);
+      await sleep(step);
+      wait -= step;
+      if (!this.limits()[kind]) return; // the limit was switched off meanwhile
+    }
+  }
+
+  // A download's progress callback that also keeps it within the limit.
+  _paced(job, report) {
+    let last = 0;
+    return async (got, total) => {
+      report(got, total);
+      const n = Number(got);
+      const more = n - last;
+      last = n;
+      if (more > 0) await this._pace('down', more, job);
+    };
+  }
+
   // ---------- encryption settings ----------
 
   encStatus() {
@@ -763,26 +947,188 @@ class TelegramDrive {
         if (!names.length) this._enqueue({ kind: 'mkdir', name: path.basename(p), folder: sub });
         for (const n of names) walk(path.join(p, n), sub);
       } else if (st.isFile()) {
-        const base = path.basename(p);
-        if (st.size > PART_LIMIT) {
-          // Too big for one Telegram file: upload it as several pieces.
-          const group = crypto.randomBytes(8).toString('hex');
-          const count = Math.ceil(st.size / PART_LIMIT);
-          for (let i = 0; i < count; i++) {
-            const offset = i * PART_LIMIT;
-            this._enqueue({
-              kind: 'upload', src: p, fileName: base, name: `${base} (part ${i + 1} of ${count})`,
-              folder: dest, size: Math.min(PART_LIMIT, st.size - offset), mtime: st.mtimeMs,
-              partOffset: offset, group, partIndex: i, partCount: count, totalSize: st.size,
-              enc: this._newEnc(),
-            });
-          }
-        } else {
-          this._enqueue({ kind: 'upload', src: p, fileName: base, name: base, folder: dest, size: st.size, mtime: st.mtimeMs, partOffset: 0, enc: this._newEnc() });
-        }
+        this._enqueueFile(p, st, dest);
       }
     };
     for (const p of paths) walk(p, folder);
+  }
+
+  // One local file -> its upload job(s) under `dest`. `replaces` lists the
+  // messages of an older copy, removed once the new one is safely stored.
+  _enqueueFile(p, st, dest, replaces, extra = {}) {
+    const base = path.basename(p);
+    if (st.size > PART_LIMIT) {
+      // Too big for one Telegram file: upload it as several pieces.
+      const group = crypto.randomBytes(8).toString('hex');
+      const count = Math.ceil(st.size / PART_LIMIT);
+      for (let i = 0; i < count; i++) {
+        const offset = i * PART_LIMIT;
+        this._enqueue({
+          kind: 'upload', src: p, fileName: base, name: `${base} (part ${i + 1} of ${count})`,
+          folder: dest, size: Math.min(PART_LIMIT, st.size - offset), mtime: st.mtimeMs,
+          partOffset: offset, group, partIndex: i, partCount: count, totalSize: st.size,
+          enc: this._newEnc(), stamp: extra.stamp || null, archiveTo: extra.archiveTo || null,
+          replaces: i === count - 1 ? replaces : null, // only after the last piece is in
+        });
+      }
+    } else {
+      this._enqueue({
+        kind: 'upload', src: p, fileName: base, name: base, folder: dest, size: st.size, mtime: st.mtimeMs,
+        partOffset: 0, enc: this._newEnc(), replaces, stamp: extra.stamp || null, archiveTo: extra.archiveTo || null,
+      });
+    }
+  }
+
+  // Saves a project folder under `destFolder`, keeping its structure. Files
+  // already stored with the same size and modified time are left alone; a
+  // changed file is uploaded and then takes the place of its old copy.
+  // Dependency folders, .gitignore entries and .env files are left out.
+  //
+  // With `opts.history` (a folder), the old copy of a changed file is not
+  // deleted: it is moved to <history>/<time of this save>/..., so the project
+  // can be brought back as it was before this save. Moving costs nothing; it
+  // only rewrites the file's label in Telegram.
+  saveProject(srcDir, destFolder, opts = {}) {
+    destFolder = normFolder(destFolder);
+    const history = opts.history ? normFolder(opts.history) : null;
+    const stamp = makeStamp(new Date());
+    const root = path.resolve(srcDir);
+    const ignored = projectIgnore(root);
+    const found = [];
+    const res = { queued: 0, unchanged: 0, ignored: 0, empty: 0, bytes: 0, replaced: 0, stamp };
+    const walk = (dir, rel) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.isSymbolicLink()) continue;
+        const r = rel ? rel + '/' + ent.name : ent.name;
+        const isDir = ent.isDirectory();
+        if (ignored(r, isDir)) { res.ignored++; continue; }
+        if (isDir) walk(path.join(dir, ent.name), r);
+        else if (ent.isFile()) {
+          const abs = path.join(dir, ent.name);
+          let st;
+          try { st = fs.statSync(abs); } catch { continue; }
+          if (st.size === 0) { res.empty++; continue; }
+          found.push({ abs, rel: r, st });
+          if (found.length > PROJECT_FILE_LIMIT) {
+            throw new Error(`This folder has more than ${PROJECT_FILE_LIMIT} files to save, which is too many to send to Telegram one by one. Add the generated or downloaded folders to .gitignore, or save a smaller folder.`);
+          }
+        }
+      }
+    };
+    walk(root, '');
+
+    const stored = new Map();
+    for (const f of this._logical()) if (isInside(destFolder, f.folder)) stored.set(f.folder + '\n' + f.name, f);
+    const waiting = new Set([this.current, ...this.queue].filter((j) => j && j.kind === 'upload').map((j) => j.folder + '\n' + j.src));
+    for (const it of found) {
+      const sub = path.posix.dirname(it.rel);
+      const dest = sub === '.' ? destFolder : joinFolder(destFolder, sub);
+      if (waiting.has(dest + '\n' + it.abs)) continue; // already on its way
+      const old = stored.get(dest + '\n' + path.basename(it.abs));
+      if (old) {
+        const e = this.items.get(old.id);
+        const same = old.complete !== false && old.size === it.st.size && e && e.mtime && Math.abs(e.mtime - it.st.mtimeMs) < 2;
+        if (same) { res.unchanged++; continue; }
+        res.replaced++;
+      }
+      const archiveTo = old && history ? (sub === '.' ? joinFolder(history, stamp) : joinFolder(joinFolder(history, stamp), sub)) : null;
+      this._enqueueFile(it.abs, it.st, dest, old ? old.partIds : null, { stamp, archiveTo });
+      res.queued++;
+      res.bytes += it.st.size;
+    }
+    // Keep the last few versions only: the oldest ones make room for this one.
+    if (history && res.replaced) {
+      const old = this.projectVersions(history).slice(HISTORY_KEEP - 1);
+      if (old.length) {
+        const gone = new Set(old.map((v) => v.stamp));
+        const ids = [];
+        for (const e of this.items.values()) {
+          if (e.type === 'file' && isInside(history, e.folder) && gone.has(e.folder.slice(history.length + 1).split('/')[0])) ids.push(e.id);
+        }
+        this._delete(ids).then(() => this.persist(), () => {});
+      }
+    }
+    return res;
+  }
+
+  // The saved versions of a project, newest first: one per save that changed
+  // something. Each holds the files as they were just before that save.
+  projectVersions(history) {
+    history = normFolder(history);
+    const byStamp = new Map();
+    for (const f of this._logical()) {
+      if (!isInside(history, f.folder) || f.folder === history) continue;
+      const stamp = f.folder.slice(history.length + 1).split('/')[0];
+      byStamp.set(stamp, (byStamp.get(stamp) || 0) + 1);
+    }
+    return [...byStamp].map(([stamp, files]) => ({ stamp, files })).sort((a, b) => (a.stamp < b.stamp ? 1 : -1));
+  }
+
+  // The files that make up a project now, or (with `stamp`) as it was just
+  // before the save made at that time. Each comes with its folder inside the project.
+  projectFiles(folder, history, stamp) {
+    folder = normFolder(folder);
+    const now = this._logical().filter((f) => isInside(folder, f.folder));
+    const rel = (f, base) => f.folder.slice(base.length + 1);
+    if (!stamp) return now.map((f) => ({ f, dir: rel(f, folder) }));
+    history = normFolder(history);
+    // A file changed at or after that save: its earliest kept copy is what it was then.
+    const then = new Map();
+    for (const f of this._logical()) {
+      if (!isInside(history, f.folder) || f.folder === history) continue;
+      const inner = f.folder.slice(history.length + 1);
+      const s = inner.split('/')[0];
+      if (s < stamp) continue;
+      const own = this.items.get(f.id);
+      if (own && own.stamp && own.stamp >= stamp) continue; // did not exist yet
+      const dir = inner.slice(s.length + 1);
+      const key = dir + '\n' + f.name;
+      if (!then.has(key) || s < then.get(key).s) then.set(key, { s, f, dir });
+    }
+    const out = [...then.values()].map(({ f, dir }) => ({ f, dir }));
+    // A file not changed since: today's copy, unless it was first added later.
+    for (const f of now) {
+      const dir = rel(f, folder);
+      if (then.has(dir + '\n' + f.name)) continue;
+      const e = this.items.get(f.id);
+      if (e && e.stamp && e.stamp >= stamp) continue;
+      out.push({ f, dir });
+    }
+    return out;
+  }
+
+  // Downloads a project (or an older version of it) into `target`, keeping its folders.
+  restoreProject(folder, history, stamp, target) {
+    const files = this.projectFiles(folder, history, stamp);
+    for (const { f, dir } of files) {
+      this._enqueue(this._downloadJob(f, dir ? path.join(target, ...dir.split('/')) : target));
+    }
+    return { files: files.length, bytes: files.reduce((s, x) => s + x.f.size, 0) };
+  }
+
+  // Every project saved by an AI tool: /<tool>/<project>, with its history
+  // in /<tool>/_history/<project>/<time>/...
+  projects() {
+    const map = new Map();
+    for (const f of this._logical()) {
+      const segs = f.folder.split('/').filter(Boolean);
+      if (segs.length < 2) continue;
+      const top = segs[0];
+      const e = this.items.get(f.id);
+      if (!AI_FOLDERS.has(top) && !(e && e.stamp)) continue;
+      const old = segs[1] === HISTORY_DIR;
+      const name = old ? segs[2] : segs[1];
+      if (!name || (old && !segs[3])) continue;
+      const key = top + '\n' + name;
+      if (!map.has(key)) map.set(key, { top, name, folder: `/${top}/${name}`, history: `/${top}/${HISTORY_DIR}/${name}`, files: 0, size: 0, last: 0, versions: new Map() });
+      const p = map.get(key);
+      if (old) p.versions.set(segs[3], (p.versions.get(segs[3]) || 0) + 1);
+      else { p.files++; p.size += f.size; p.last = Math.max(p.last, f.date || 0); }
+    }
+    return [...map.values()]
+      .filter((p) => p.files > 0)
+      .map((p) => ({ ...p, versions: [...p.versions].map(([stamp, files]) => ({ stamp, files })).sort((a, b) => (a.stamp < b.stamp ? 1 : -1)) }))
+      .sort((a, b) => b.last - a.last);
   }
 
   _downloadJob(f, dest) {
@@ -839,6 +1185,7 @@ class TelegramDrive {
       if (!this.client || !this.peer) {
         // Locked or signed out: unfinished uploads stay saved for next time.
         this.queue = [];
+        this.paused = [];
         break;
       }
       const job = this.queue.shift();
@@ -861,6 +1208,15 @@ class TelegramDrive {
           // Locked or signed out mid-upload. The job stays saved in the
           // vault and comes back, at the part it reached, on the next unlock.
           this.current = null;
+          continue;
+        }
+        if (code === 'PAUSED') {
+          // The user paused it: keep how far it got and step aside for the next one.
+          this.current = null;
+          job.pausing = false;
+          this.paused.push(job);
+          this._report(job, 'paused', this._fraction(job));
+          this._saveUploads(true);
           continue;
         }
         if (code === 'CANCELLED') {
@@ -921,6 +1277,7 @@ class TelegramDrive {
   async _persistently(job, client, progress, call) {
     for (;;) {
       if (job.cancelled) throw new Error('CANCELLED');
+      if (job.pausing) throw new Error('PAUSED');
       if (this.client !== client) throw new Error('INTERRUPTED');
       try {
         const res = await withTimeout(call(), 120000);
@@ -958,16 +1315,20 @@ class TelegramDrive {
     const iv = job.enc ? Buffer.from(job.enc.v, 'base64') : null;
 
     const fd = await fs.promises.open(job.src, 'r');
+    // After a pause and resume, workers left over from the earlier run must stop.
+    const run = (job.run = (job.run || 0) + 1);
     try {
       let next = job.done;
       const finished = new Set();
       const worker = async () => {
         while (next < total) {
+          if (job.run !== run) return;
           const i = next++;
           const len = Math.min(PART_SIZE, job.size - i * PART_SIZE);
           let bytes = Buffer.alloc(len);
           await fd.read(bytes, 0, len, base + i * PART_SIZE);
           if (key) bytes = cryptPart(key, iv, i * PART_SIZE, bytes);
+          await this._pace('up', len, job);
           await this._persistently(job, client, progress, () =>
             client.invoke(
               big
@@ -1022,6 +1383,21 @@ class TelegramDrive {
     }
     const e = this._entry(msg);
     if (e) this.items.set(e.id, e);
+    if (job.replaces && job.replaces.length) {
+      const old = job.replaces.filter((id) => id !== (e && e.id) && this.items.has(id));
+      try {
+        if (job.archiveTo) {
+          // keep the old copy: move it into the project's history
+          for (const id of old) {
+            const o = this.items.get(id);
+            await this._setText(id, fileMeta(o, job.archiveTo, o.name));
+            o.folder = job.archiveTo;
+          }
+        } else {
+          await this._delete(old);
+        }
+      } catch {} // the old copy staying behind is harmless; the next save retries
+    }
   }
 
   // ---------- unfinished uploads ----------
@@ -1031,12 +1407,14 @@ class TelegramDrive {
     const write = () => {
       this.uploadsSavedAt = Date.now();
       if (!this.vault.unlocked) return;
-      const list = [this.current, ...this.queue]
+      const list = [this.current, ...this.queue, ...this.paused]
         .filter((j) => j && j.kind === 'upload' && !j.cancelled)
         .map((j) => ({
           name: j.name, fileName: j.fileName, src: j.src, folder: j.folder, size: j.size, mtime: j.mtime,
           partOffset: j.partOffset || 0, group: j.group, partIndex: j.partIndex, partCount: j.partCount, totalSize: j.totalSize,
-          fileId: j.fileId || null, done: j.done || 0, enc: j.enc || null,
+          fileId: j.fileId || null, done: j.done || 0, enc: j.enc || null, replaces: j.replaces || null,
+          stamp: j.stamp || null, archiveTo: j.archiveTo || null,
+          paused: this.paused.includes(j) || !!j.pausing,
         }));
       this.vault.set({ uploads: list });
     };
@@ -1054,6 +1432,7 @@ class TelegramDrive {
     if (this.uploadsRestored) return;
     this.uploadsRestored = true;
     const saved = this.vault.get('uploads');
+    this.paused = [];
     if (!Array.isArray(saved)) return;
     for (const u of saved) {
       let st;
@@ -1064,15 +1443,57 @@ class TelegramDrive {
       }
       // A split piece reads a range of the source; compare against the whole file.
       const same = st.mtimeMs === u.mtime && (u.group ? true : st.size === u.size);
-      this._enqueue({
+      const job = {
         kind: 'upload', name: u.name, fileName: u.fileName, src: u.src, folder: u.folder, size: u.size, mtime: st.mtimeMs,
         partOffset: u.partOffset || 0, group: u.group, partIndex: u.partIndex, partCount: u.partCount, totalSize: u.totalSize,
         // a file changed on disk starts over; an untouched one continues
         fileId: same ? u.fileId : null, done: same ? u.done : 0,
         // an untouched file keeps its counter; one that starts over gets a new one
         enc: u.enc ? (same ? u.enc : { ...u.enc, v: crypto.randomBytes(16).toString('base64') }) : null,
-      });
+        replaces: Array.isArray(u.replaces) ? u.replaces : null,
+        stamp: u.stamp || null, archiveTo: u.archiveTo || null,
+      };
+      if (u.paused) {
+        // it was paused when the app closed: it stays paused
+        job.tid = this.nextTransfer++;
+        this.paused.push(job);
+        this._report(job, 'paused', this._fraction(job));
+      } else {
+        this._enqueue(job);
+      }
     }
+  }
+
+  // How much of an upload is already at Telegram (0..1).
+  _fraction(job) {
+    return job.kind === 'upload' && job.done && job.size ? Math.min(1, (job.done * PART_SIZE) / job.size) : 0;
+  }
+
+  // Pauses a transfer. A waiting one just steps out of the line. An upload
+  // that is running stops after the parts already on their way, and keeps
+  // what it sent. A running download cannot be paused.
+  pauseTransfer(tid) {
+    const queued = this.queue.find((j) => j.tid === tid);
+    if (queued) {
+      this.queue = this.queue.filter((j) => j !== queued);
+      this.paused.push(queued);
+      this._report(queued, 'paused', this._fraction(queued));
+    } else if (this.current && this.current.tid === tid && this.current.kind === 'upload') {
+      this.current.pausing = true;
+    }
+    this._saveUploads(true);
+  }
+
+  // Puts a paused transfer back at the front of the line.
+  resumeTransfer(tid) {
+    const job = this.paused.find((j) => j.tid === tid);
+    if (!job) return;
+    this.paused = this.paused.filter((j) => j !== job);
+    job.pausing = false;
+    this.queue.unshift(job);
+    this._report(job, 'queued', this._fraction(job));
+    this._saveUploads(true);
+    this._pump();
   }
 
   cancelTransfer(tid) {
@@ -1080,10 +1501,138 @@ class TelegramDrive {
     if (queued) {
       this.queue = this.queue.filter((j) => j !== queued);
       this._report(queued, 'cancelled', 0);
+    } else if (this.paused.some((j) => j.tid === tid)) {
+      const job = this.paused.find((j) => j.tid === tid);
+      this.paused = this.paused.filter((j) => j !== job);
+      job.cancelled = true;
+      this._report(job, 'cancelled', 0);
     } else if (this.current && this.current.tid === tid) {
       this.current.cancelled = true;
     }
     this._saveUploads(true);
+  }
+
+  // Fetches a stored file several parts at a time, which is much faster than
+  // one part after another. If that way is refused, the plain way is used.
+  async _fetch(msg, outFile, job, progress) {
+    try {
+      const t0 = Date.now();
+      await this._fetchParallel(msg, outFile, job, progress);
+      const secs = (Date.now() - t0) / 1000;
+      const mb = Number(msg.document.size) / 1048576;
+      if (mb > 5) console.log('[download] ' + mb.toFixed(0) + ' MB in ' + secs.toFixed(0) + ' s = ' + (mb / secs).toFixed(2) + ' MB/s');
+    } catch (err) {
+      const code = err && err.message;
+      if (code === 'CANCELLED' || code === 'INTERRUPTED') throw err;
+      console.log('[download] fast way not used:', (err && (err.errorMessage || err.message)) || err);
+      await this.client.downloadMedia(msg, { outputFile: outFile, progressCallback: progress });
+    }
+  }
+
+  // Extra connections to Telegram, used only for downloading. Many internet
+  // lines give one connection little speed; several side by side add up
+  // (measured: 0.15 MB/s on one, about 2 MB/s on eight).
+  async _dlConnections(client, dc, want) {
+    if (this._dlPool && this._dlPool.client !== client) this._dlClose();
+    if (!this._dlPool) this._dlPool = { client, senders: [] };
+    const pool = this._dlPool;
+    clearTimeout(pool.timer);
+    pool.senders = pool.senders.filter((x) => x && !x.userDisconnected);
+    while (pool.senders.length < want) {
+      try {
+        const x = await withTimeout(client._connectSender(client._createExportedSender(dc), dc), 12000);
+        client._initRequest.query = new Api.help.GetConfig();
+        await withTimeout(x.send(new Api.InvokeWithLayer({ layer: LAYER, query: client._initRequest })), 12000);
+        pool.senders.push(x);
+      } catch (err) {
+        break; // use the ones that did open
+      }
+    }
+    return pool.senders.slice(0, want);
+  }
+
+  // The extra connections are kept for a short while, so the next file or the
+  // next piece starts at once, then closed.
+  _dlIdle() {
+    const pool = this._dlPool;
+    if (!pool) return;
+    clearTimeout(pool.timer);
+    pool.timer = setTimeout(() => this._dlClose(), 20000);
+    if (pool.timer.unref) pool.timer.unref();
+  }
+
+  _dlClose() {
+    const pool = this._dlPool;
+    this._dlPool = null;
+    if (!pool) return;
+    clearTimeout(pool.timer);
+    for (const x of pool.senders) Promise.resolve().then(() => x.disconnect()).catch(() => {});
+  }
+
+  async _fetchParallel(msg, outFile, job, progress) {
+    const client = this.client;
+    const doc = msg.document;
+    const size = Number(doc.size);
+    if (typeof client.invokeWithSender !== 'function' || !doc.id || !size) throw new Error('NO_PARALLEL');
+    const location = new Api.InputDocumentFileLocation({ id: doc.id, accessHash: doc.accessHash, fileReference: doc.fileReference, thumbSize: '' });
+    const total = Math.ceil(size / DL_PART);
+    let dc = doc.dcId;
+    const home = !!client.session && dc === client.session.dcId;
+    // A lane is one connection; each lane asks for one part at a time.
+    let lanes = [];
+    if (home && size >= DL_MANY_FROM && typeof client._createExportedSender === 'function' && !process.env.SKYSTASH_DL_SINGLE) {
+      const extra = await this._dlConnections(client, dc, Math.min(DL_CONNS, total));
+      lanes = extra.map((x) => async () => x);
+      if (lanes.length) lanes.push(async () => client._sender); // the main connection helps too
+      if (DL_DEBUG) console.log('[download] using ' + lanes.length + ' connections');
+    }
+    if (!lanes.length) {
+      if (typeof client.getSender !== 'function') throw new Error('NO_PARALLEL');
+      // Asking for the connection every time also tells the library it is
+      // still in use, so it does not reset it in the middle of the file.
+      const lane = async () => (home && client._sender ? client._sender : client.getSender(dc));
+      lanes = Array.from({ length: Math.min(DL_WORKERS, total) }, () => lane);
+    }
+    const part = async (i, lane) => {
+      for (let tries = 0; ; tries++) {
+        if (job.cancelled) throw new Error('CANCELLED');
+        if (this.client !== client) throw new Error('INTERRUPTED');
+        try {
+          const sender = await lane();
+          const res = await withTimeout(
+            client.invokeWithSender(new Api.upload.GetFile({ location, offset: bigInt(i).multiply(DL_PART), limit: DL_PART, precise: true }), sender),
+            60000
+          );
+          if (!res || !res.bytes) throw new Error('NO_BYTES');
+          return res.bytes;
+        } catch (err) {
+          if (DL_DEBUG) console.log('[download] part ' + i + ' failed: ' + ((err && (err.errorMessage || err.message)) || err) + (err && err.seconds ? ' wait ' + err.seconds + ' s' : ''));
+          if (err && err.newDc) { dc = err.newDc; continue; } // the file lives in another data centre
+          if (err && err.seconds) { await sleep(err.seconds * 1000 + 500); if (tries < 30) continue; } // Telegram asked us to slow down
+          if (isRefusal(err) || tries >= 8) throw err;
+          await sleep(1500);
+        }
+      }
+    };
+    const fh = await fs.promises.open(outFile, 'w');
+    try {
+      let next = 0;
+      let got = 0;
+      const worker = async (lane) => {
+        while (next < total) {
+          const i = next++;
+          const bytes = await part(i, lane);
+          if (bytes.length !== Math.min(DL_PART, size - i * DL_PART)) throw new Error('SHORT_PART');
+          await fh.write(bytes, 0, bytes.length, i * DL_PART);
+          got += bytes.length;
+          await progress(got, size);
+        }
+      };
+      await Promise.all(lanes.slice(0, total).map(worker));
+    } finally {
+      await fh.close();
+      this._dlIdle();
+    }
   }
 
   async _download(job) {
@@ -1097,10 +1646,7 @@ class TelegramDrive {
     // An encrypted file is fetched to a temporary name, then decrypted into place.
     const fetched = dec ? target + '.part' : target;
     try {
-      await this.client.downloadMedia(msg, {
-        outputFile: fetched,
-        progressCallback: (got, total) => tick(Number(got) / Math.max(1, Number(total))),
-      });
+      await this._fetch(msg, fetched, job, this._paced(job, (got, total) => tick(Number(got) / Math.max(1, Number(total)))));
       if (dec) {
         await pipeline(fs.createReadStream(fetched), dec, fs.createWriteStream(target));
         fs.rmSync(fetched, { force: true });
@@ -1140,10 +1686,7 @@ class TelegramDrive {
         const dec = this._decipherFor(msg); // each piece has its own counter
         const piece = path.join(os.tmpdir(), `td-dl-${crypto.randomBytes(8).toString('hex')}`);
         try {
-          await this.client.downloadMedia(msg, {
-            outputFile: piece,
-            progressCallback: (got) => tick((doneBytes + Number(got)) / Math.max(1, job.size)),
-          });
+          await this._fetch(msg, piece, job, this._paced(job, (got) => tick((doneBytes + Number(got)) / Math.max(1, job.size))));
           await new Promise((res, rej) => {
             const rs = fs.createReadStream(piece);
             const src = dec ? rs.pipe(dec) : rs;
@@ -1181,4 +1724,4 @@ function uniquePath(p) {
   }
 }
 
-module.exports = { TelegramDrive, friendly, channelGone, _enc: { encKeyFrom, encCheck, ctrAt, cryptPart, PART_SIZE } };
+module.exports = { HISTORY_DIR, TelegramDrive, friendly, channelGone, _project: { gitignoreRules, projectIgnore }, _enc: { encKeyFrom, encCheck, ctrAt, cryptPart, PART_SIZE } };

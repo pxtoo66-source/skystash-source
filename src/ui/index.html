@@ -31,6 +31,7 @@
       </div>
       <button id="btn-upload" class="primary">Upload files</button>
       <button id="btn-mkdir">New folder</button>
+      <button id="btn-projects" title="Projects saved by your AI tools">Projects</button>
       <nav id="tree" class="tree" aria-label="Folders"></nav>
       <div class="side-foot">
         <div id="usage" class="muted"></div>
@@ -60,6 +61,11 @@
       <div id="drop" class="drop" hidden><div>Drop to upload here</div></div>
     </main>
 
+    <button type="button" id="transfers-toggle" class="transfers-toggle" title="Show or hide uploads and downloads" aria-label="Show or hide uploads and downloads">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 20V5M4 9l4-4 4 4M16 4v15M12 15l4 4 4-4"/></svg>
+      <span id="transfers-badge" class="transfers-badge" hidden></span>
+    </button>
+    <div id="ctx" class="ctx" hidden role="menu"></div>
     <div id="transfers" class="transfers" hidden>
       <header><span id="transfers-title">Transfers</span><button id="transfers-clear" class="link">Clear finished</button></header>
       <div id="transfers-list"></div>

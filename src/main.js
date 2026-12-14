@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage } = require('electron');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
@@ -7,6 +7,9 @@ const { Vault } = require('./vault');
 const { TelegramDrive, friendly, channelGone } = require('./tg');
 const config = require('./config');
 const whatsNew = require('./whatsnew');
+const { McpBridge } = require('./mcp');
+const claudeLink = require('./claude-link');
+const toolLinks = require('./tool-links');
 
 // The app was first called TeleDrive: bring its saved login over, once.
 try {
@@ -31,6 +34,7 @@ function isOwner() {
 let win = null;
 let vault = null;
 let drive = null;
+let mcp = null; // the AI connector (see mcp.js)
 
 function emit(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send('event', channel, payload);
@@ -46,6 +50,8 @@ function stage() {
 
 async function state(extra) {
   const s = { stage: stage(), ...extra };
+  // The AI connector runs only while the drive is open.
+  if (mcp) mcp.sync(s.stage === 'drive');
   // Owner info rides along at the login screen too, so a mistyped replacement
   // key can be corrected there instead of locking the owner out.
   s.owner = isOwner();
@@ -257,12 +263,106 @@ function registerIpc() {
     return { drive: drive.snapshot() };
   });
 
+  // The AI connector: on/off, and what to paste into the AI tool.
+  // The AI tools SkyStash can link with one click. `grant` is the name the
+  // tool's link is kept under; it also decides the folder its projects go in.
+  const AI_TOOLS = [
+    { id: 'claude', label: 'Claude', grant: 'Claude Code', desc: 'Claude Code and the Code tab of the Claude desktop app', ...claudeLink },
+    { id: 'cursor', label: 'Cursor', grant: 'Cursor', desc: 'The Cursor editor', ...toolLinks.cursor },
+    { id: 'vscode', label: 'VS Code', grant: 'VS Code', desc: 'Visual Studio Code (Copilot agent mode)', ...toolLinks.vscode },
+  ];
+  const mcpInfo = () => {
+    const info = mcp.info();
+    const has = (name) => info.linked.some((g) => g.name === name);
+    return {
+      mcp: {
+        ...info,
+        tools: AI_TOOLS.map((t) => ({ id: t.id, label: t.label, desc: t.desc, grant: t.grant, found: t.installed(), linked: has(t.grant) && t.linked(info.url) })),
+        rule: { found: toolLinks.rule.found(), on: toolLinks.rule.on(), text: toolLinks.rule.text },
+      },
+    };
+  };
+  handle('mcp:info', async () => mcpInfo());
+  handle('mcp:set', async (on) => {
+    mcp.setOn(on);
+    mcp.sync(stage() === 'drive');
+    await new Promise((r) => setTimeout(r, 150)); // let a busy-port error arrive
+    return mcpInfo();
+  });
+  // One click: switch the connector on, make a token for the tool, and put
+  // SkyStash into that tool's own settings.
+  handle('mcp:connectTool', async (id) => {
+    const tool = AI_TOOLS.find((t) => t.id === id);
+    if (!tool) throw new Error('Unknown tool.');
+    if (stage() !== 'drive') throw new Error('Unlock SkyStash first.');
+    mcp.setOn(true);
+    mcp.sync(true);
+    await new Promise((r) => setTimeout(r, 150));
+    const info = mcp.info();
+    if (!info.running) throw new Error(info.error || 'The connector could not start.');
+    const token = mcp.grant(tool.grant);
+    try {
+      await tool.link(info.url, token);
+    } catch (err) {
+      mcp.revoke(tool.grant);
+      throw err;
+    }
+    return mcpInfo();
+  });
+  const unlinkTools = async (names) => {
+    for (const t of AI_TOOLS) if (names.includes(t.grant)) await t.unlink().catch(() => {});
+  };
+  handle('mcp:unlink', async (at) => {
+    await unlinkTools(mcp.revoke(Number(at)));
+    return mcpInfo();
+  });
+  handle('mcp:newToken', async () => {
+    const names = mcp.info().linked.map((g) => g.name);
+    mcp.newToken();
+    await unlinkTools(names);
+    return mcpInfo();
+  });
+  // Adds or removes the "save when you finish" rule in Claude's own instructions.
+  handle('mcp:rule', async (on) => {
+    toolLinks.rule.set(!!on);
+    return mcpInfo();
+  });
+
+  // Projects saved by AI tools, and getting one back (now or an older version).
+  handle('projects:list', async () => ({ projects: drive.projects() }));
+  handle('projects:restore', async (folder, stamp) => {
+    const p = drive.projects().find((x) => x.folder === folder);
+    if (!p) throw new Error('That project is no longer there. Click Refresh.');
+    if (stamp && !p.versions.some((v) => v.stamp === stamp)) throw new Error('That version is no longer there.');
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Restore "' + p.name + '" into',
+      defaultPath: app.getPath('documents'),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled) return { dir: null };
+    const target = path.join(res.filePaths[0], stamp ? p.name + ' (' + stamp + ')' : p.name);
+    if (fs.existsSync(target) && fs.readdirSync(target).length) {
+      throw new Error(target + ' already has files in it. Choose another folder so nothing is overwritten.');
+    }
+    const r = drive.restoreProject(p.folder, p.history, stamp || null, target);
+    return { dir: target, files: r.files };
+  });
+
   handle('drive:refresh', healing(async () => ({ drive: await drive.refresh() })));
   handle('drive:mkdir', healing(async (parent, name) => ({ drive: await drive.createFolder(parent, name) })));
   handle('drive:moveFolder', healing(async (from, to) => ({ drive: await drive.moveFolder(from, to) })));
   handle('drive:deleteFolder', healing(async (folder) => ({ drive: await drive.deleteFolder(folder) })));
   handle('drive:deleteFiles', healing(async (ids) => ({ drive: await drive.deleteFiles(ids) })));
   handle('drive:updateFile', healing(async (id, change) => ({ drive: await drive.updateFile(id, change) })));
+
+  handle('drive:copy', healing(async (ids, folders, dest) => ({
+    drive: await drive.copyItems((ids || []).map(Number), (folders || []).map(String), String(dest || '/')),
+  })));
+  handle('limits:get', async () => ({ limits: drive.limits() }));
+  handle('limits:set', async (l) => {
+    drive.setLimits(l || {});
+    return { limits: drive.limits() };
+  });
 
   handle('drive:thumb', async (id) => ({ data: await drive.thumbnail(Number(id)) }));
 
@@ -277,6 +377,12 @@ function registerIpc() {
     drive.enqueueUploads(paths.filter((p) => typeof p === 'string' && p), folder);
   });
 
+  handle('transfer:pause', async (tid) => {
+    drive.pauseTransfer(Number(tid));
+  });
+  handle('transfer:resume', async (tid) => {
+    drive.resumeTransfer(Number(tid));
+  });
   handle('transfer:cancel', async (tid) => {
     drive.cancelTransfer(Number(tid));
   });
@@ -356,6 +462,61 @@ function createWindow() {
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  // Closing the window keeps SkyStash running next to the clock, so uploads,
+  // downloads and AI saves carry on. "Quit" in the icon's menu really closes it.
+  win.on('close', (e) => {
+    if (quitting || !tray) return;
+    e.preventDefault();
+    win.hide();
+    if (!trayHintShown) {
+      trayHintShown = true;
+      try {
+        tray.displayBalloon({ title: 'SkyStash is still running', content: 'Uploads and downloads continue. Click the icon to open it, right-click to quit.', iconType: 'info' });
+      } catch {}
+    }
+  });
+}
+
+let tray = null;
+let quitting = false;
+let trayHintShown = false;
+
+function showWindow() {
+  if (!win || win.isDestroyed()) return createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+// Stops everything cleanly, then closes the app for real.
+async function quitApp() {
+  if (quitting) return;
+  quitting = true;
+  try {
+    if (mcp) mcp.stop();
+    if (drive) {
+      drive.saveProgress();
+      await drive.disconnect();
+    }
+  } catch {}
+  app.quit();
+}
+
+function createTray() {
+  try {
+    const icon = nativeImage.createFromPath(path.join(__dirname, 'icon.png')).resize({ width: 32, height: 32, quality: 'best' });
+    tray = new Tray(icon);
+    tray.setToolTip('SkyStash');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Open SkyStash', click: showWindow },
+      { type: 'separator' },
+      { label: 'Quit SkyStash', click: quitApp },
+    ]));
+    tray.on('click', showWindow);
+    tray.on('double-click', showWindow);
+  } catch {
+    tray = null; // no tray on this system: closing the window quits, as before
+  }
 }
 
 // Look for a newer release (see "publish" in package.json) when the app
@@ -402,13 +563,56 @@ app.whenReady().then(() => {
   ipcMain.handle('window:mode', (_e, mode) => setWindowMode(mode));
   vault = new Vault(path.join(app.getPath('userData'), 'vault.json'));
   drive = new TelegramDrive({ vault, emit });
+  mcp = new McpBridge({
+    drive,
+    vault,
+    version: app.getVersion(),
+    // An AI tool asks to be linked: the user answers in the app's own window.
+    confirm: async ({ name }) => {
+      if (!win || win.isDestroyed()) return false;
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      win.flashFrame(true);
+      const r = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'SkyStash',
+        message: `Allow "${name}" to use your SkyStash?`,
+        detail: 'It will be able to save, list and restore projects in your drive. It cannot delete anything.\n\nOnly allow this if you just started linking an AI tool yourself.',
+        buttons: ['Allow', 'Deny'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      });
+      win.flashFrame(false);
+      return r.response === 0;
+    },
+  });
   registerIpc();
   createWindow();
+  createTray();
   // Wait for the page, so it is there to show the progress bar.
   win.webContents.once('did-finish-load', checkForUpdates);
 });
 
+// Only one SkyStash at a time: starting it again shows the one already running.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => { if (app.isReady()) showWindow(); });
+}
+
+// Quitting from anywhere else (an update, Windows shutting down): keep upload progress.
+app.on('before-quit', () => {
+  quitting = true;
+  try {
+    if (mcp) mcp.stop();
+    if (drive) drive.saveProgress();
+  } catch {}
+});
+
 app.on('window-all-closed', async () => {
+  if (mcp) mcp.stop();
   if (drive) {
     drive.saveProgress();
     await drive.disconnect();

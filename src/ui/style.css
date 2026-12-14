@@ -236,8 +236,8 @@ body.compact .card {
 
 /* ---------- transfers ---------- */
 .transfers {
-  position: fixed; right: 26px; bottom: 26px;
-  width: 340px; max-height: 320px;
+  position: fixed; right: 26px; bottom: 78px;
+  width: 340px; max-height: min(320px, calc(100vh - 150px));
   display: flex; flex-direction: column;
   background: var(--raised);
   border: 1px solid var(--line);
@@ -263,7 +263,11 @@ body.compact .card {
 
 /* ---------- modal + toast ---------- */
 .modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); display: grid; place-items: center; padding: 24px; z-index: 10; }
-.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+/* A long dialog (Settings, Connect an AI tool) scrolls inside the window
+   instead of running off its bottom edge; the buttons stay in view. */
+#modal-form { max-height: calc(100vh - 48px); display: flex; flex-direction: column; min-height: 0; }
+#modal-body { overflow-y: auto; min-height: 0; padding-right: 4px; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex: none; }
 /* Shown over everything while an update downloads at startup. */
 .update {
   position: fixed; inset: 0; z-index: 50;
@@ -284,9 +288,88 @@ body.compact .card {
 
 .news { margin: 4px 0 0; padding-left: 20px; line-height: 1.7; }
 
+.set-head { margin-top: 16px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.linked-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 8px;
+}
+.linked-row button { flex: none; }
+.set-label.ok { color: #7fd6a0; }
+.copy-wrap { position: relative; margin-top: 10px; }
+.copy-box {
+  width: 100%; margin-top: 4px; padding: 8px 62px 8px 10px; resize: none;
+  background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+  font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px; line-height: 1.45; word-break: break-all;
+}
+.copy-btn { position: absolute; right: 6px; bottom: 8px; padding: 3px 10px; font-size: 12px; }
+
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
   background: var(--raised); color: var(--text); border: 1px solid var(--line);
   padding: 9px 16px; border-radius: 8px; z-index: 20;
   max-width: 80%;
 }
+
+/* Side list: arrows that open and close a folder. */
+.chev {
+  display: inline-block; width: 16px; flex: none; text-align: center; font-size: 15px; line-height: 1;
+  color: var(--muted); border-radius: 4px; transition: transform .12s;
+}
+.chev:hover { color: var(--text); background: var(--hover); }
+.chev.open { transform: rotate(90deg); }
+.chev.none { visibility: hidden; }
+.tree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree button { display: flex; align-items: center; gap: 4px; }
+
+/* The round button, bottom right, that shows and hides uploads and downloads. */
+.transfers-toggle {
+  position: fixed; right: 26px; bottom: 26px; z-index: 5;
+  width: 42px; height: 42px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--raised); color: var(--muted); border: 1px solid var(--line);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, .5);
+}
+.transfers-toggle:hover { color: var(--text); background: var(--hover); }
+.transfers-toggle.on { color: var(--accent); border-color: var(--accent); }
+.transfers-toggle.busy svg { animation: transfers-pulse 1.4s ease-in-out infinite; }
+@keyframes transfers-pulse { 50% { opacity: .45; } }
+.transfers-badge {
+  position: absolute; top: -5px; right: -5px; min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 9px; background: var(--accent); color: #14121c; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
+
+/* Connect dialog and Projects page. */
+.linked-row.off { opacity: .55; }
+.project { background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+.project-top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.project-info { flex: 1; min-width: 0; }
+.project-info > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-top button { flex: none; }
+.version { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 8px 0 2px; margin-top: 6px; font-size: 13px; }
+.version button { flex: none; }
+
+/* Pause and resume buttons on a transfer. */
+.tr-x.tr-go { font-size: 13px; }
+.tr-x.tr-go:hover { color: var(--accent); }
+.tr.paused .bar i { background: var(--muted); }
+.tr.paused .line { color: var(--muted); }
+.tr-size { font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+/* Right-click menu. */
+.ctx {
+  position: fixed; z-index: 50; min-width: 190px; padding: 5px;
+  background: var(--raised); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 14px 38px rgba(0, 0, 0, .6);
+}
+.ctx button {
+  display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--text);
+  padding: 7px 12px; border-radius: 6px; font-size: 13px;
+}
+.ctx button:hover:not(:disabled) { background: var(--hover); }
+.ctx button:disabled { color: var(--muted); opacity: .55; cursor: default; }
+.ctx button.danger { color: var(--danger); }
+.ctx-line { height: 1px; background: var(--line); margin: 4px 6px; }
+.item.cut, .tile.cut { opacity: .45; }
+
+/* A folder that dragged rows can be dropped into. */
+.drop-into { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 8px; background: var(--hover); }

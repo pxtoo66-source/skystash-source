@@ -7,10 +7,11 @@ const CHANNELS = [
   'login:start', 'login:provide', 'login:cancel', 'logout',
   'drive:refresh', 'drive:mkdir', 'drive:moveFolder', 'drive:deleteFolder',
   'drive:deleteFiles', 'drive:updateFile', 'drive:thumb',
-  'upload:pick', 'upload:paths', 'transfer:cancel',
+  'upload:pick', 'upload:paths', 'transfer:cancel', 'drive:copy', 'limits:get', 'limits:set', 'transfer:pause', 'transfer:resume',
   'download:files', 'download:folder',
   'window:mode',
   'enc:set', 'enc:on',
+  'mcp:info', 'mcp:set', 'mcp:newToken', 'mcp:connectTool', 'mcp:unlink', 'mcp:rule', 'projects:list', 'projects:restore',
 ];
 
 contextBridge.exposeInMainWorld('api', {
