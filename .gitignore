@@ -13,3 +13,8 @@ vault.json
 Thumbs.db
 # Private key material
 src/secrets.js
+
+# Rust build: machine-only settings and generated files
+rust/.cargo/
+rust/**/target/
+rust/**/gen/

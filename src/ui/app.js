@@ -936,6 +936,26 @@ const signOut = () =>
     ok: 'Sign out',
     onSubmit: () => run('logout'),
   });
+const uninstallApp = () =>
+  modal({
+    title: 'Uninstall SkyStash?',
+    text: 'SkyStash and its shortcuts will be removed from this PC. Your files stay safe in your Telegram account.',
+    fields: [{
+      name: 'keep', label: 'Your sign-in and password on this PC', type: 'select', value: 'keep',
+      options: [
+        { value: 'keep', label: 'Keep them, for when I install SkyStash again' },
+        { value: 'remove', label: 'Remove them too' },
+      ],
+    }],
+    ok: 'Uninstall',
+    danger: true,
+    onSubmit: async ({ keep }) => {
+      const r = await call('app:uninstall', keep === 'keep');
+      if (!r.ok) return r.error;
+      toast('SkyStash is being removed. Goodbye!');
+      return null;
+    },
+  });
 const changePassword = () =>
   modal({
     title: 'Change app password',
@@ -1225,6 +1245,13 @@ function openSettings() {
     rows.push(settingRow('API keys (owner)', 'Replace this app’s Telegram developer keys', () => { closeSettings(); editKeys(); }));
   }
   rows.push(settingRow('Sign out of Telegram', 'Your files stay safe in your Telegram account', () => { closeSettings(); signOut(); }, true));
+  // Only the Rust version installs itself, so only it can uninstall.
+  if (window.api.native) {
+    call('app:info').then((r) => {
+      if (!r.ok || !r.installed || $('modal').hidden) return;
+      $('modal-body').append(settingRow('Uninstall SkyStash', 'Remove the app and its shortcuts from this PC', () => { closeSettings(); uninstallApp(); }, true));
+    });
+  }
   $('modal-body').replaceChildren(...rows);
   $('modal-cancel').onclick = closeSettings;
   $('modal-form').onsubmit = (e) => { e.preventDefault(); closeSettings(); };

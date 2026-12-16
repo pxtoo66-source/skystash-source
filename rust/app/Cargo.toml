@@ -1,0 +1,38 @@
+[package]
+name = "skystash"
+version = "0.5.0"
+edition = "2021"
+description = "SkyStash: your files in your own Telegram"
+
+[dependencies]
+skystash-core = { path = "../core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+rfd = "0.15"
+chrono = "0.4"
+ureq = { version = "2", features = ["json"] }
+grammers-client = "0.12"
+grammers-mtsender = "0.12"
+grammers-tl-types = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+winreg = "0.55"
+windows-core = "0.62"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
