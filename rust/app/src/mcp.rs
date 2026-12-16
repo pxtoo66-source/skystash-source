@@ -557,7 +557,7 @@ async fn confirm(name: &str) -> bool {
     let r = rfd::AsyncMessageDialog::new()
         .set_title("SkyStash")
         .set_level(rfd::MessageLevel::Info)
-        .set_description(format!("Allow \"{name}\" to use your SkyStash?\n\nIt will be able to save, list and restore projects in your drive. It cannot delete anything.\n\nOnly allow this if you just started linking an AI tool yourself.\n\nOK = allow.   Cancel = deny."))
+        .set_description(format!("Allow \"{name}\" to use your SkyStash?\n\nIt will be able to save, list and restore projects in your drive. It cannot delete anything.\n\nOnly allow this if you just started linking an AI tool yourself."))
         .set_buttons(rfd::MessageButtons::OkCancelCustom("Allow".into(), "Deny".into()))
         .show()
         .await;

@@ -15,7 +15,7 @@ anyhow = "1"
 base64 = "0.22"
 sha2 = "0.10"
 rand = "0.8"
-rfd = "0.15"
+rfd = { version = "0.15", features = ["common-controls-v6"] }
 chrono = "0.4"
 ureq = { version = "2", features = ["json"] }
 grammers-client = "0.12"

@@ -232,40 +232,35 @@ pub fn after_start(a: &Args) {
     }
 }
 
-/// Paths the user chose "Just run it" for, so they are not asked again.
-fn portable_file() -> PathBuf {
-    places().data.join("run-here.txt")
+enum Choice {
+    Install,
+    OneTime,
+    Close,
 }
 
-fn chose_portable(me: &Path) -> bool {
-    std::fs::read_to_string(portable_file()).map(|t| t.lines().any(|l| same_path(Path::new(l), me))).unwrap_or(false)
-}
-
-fn remember_portable(me: &Path) {
-    let f = portable_file();
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let mut t = std::fs::read_to_string(&f).unwrap_or_default();
-    t.push_str(&format!("{}\n", me.display()));
-    let _ = std::fs::write(f, t);
-}
-
-/// Asks once: install on this PC, or just run from here.
-fn ask_install() -> bool {
+/// Asks: install on this PC, or run it one time from here.
+fn ask_install() -> Choice {
     #[cfg(debug_assertions)]
     if let Ok(v) = std::env::var("SKYSTASH_TEST_INSTALL") {
-        return v == "install";
+        return if v == "install" { Choice::Install } else { Choice::OneTime };
     }
     let r = rfd::MessageDialog::new()
         .set_title("SkyStash")
         .set_level(rfd::MessageLevel::Info)
         .set_description(
             "Install SkyStash on this PC?\n\n\
-             OK = install it, with a shortcut on your desktop.\n\
-             Cancel = just run it from here.",
+             Install = add SkyStash to your PC, with a shortcut on your desktop.\n\
+             Run one time = just open it from here.",
         )
-        .set_buttons(rfd::MessageButtons::OkCancelCustom("Install".into(), "Just run it".into()))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom("Install".into(), "Run one time".into()))
         .show();
-    matches!(r, rfd::MessageDialogResult::Custom(ref s) if s == "Install") || matches!(r, rfd::MessageDialogResult::Ok)
+    match r {
+        rfd::MessageDialogResult::Custom(s) if s == "Install" => Choice::Install,
+        rfd::MessageDialogResult::Custom(s) if s == "Run one time" => Choice::OneTime,
+        rfd::MessageDialogResult::Ok => Choice::Install,
+        rfd::MessageDialogResult::Cancel => Choice::OneTime,
+        _ => Choice::Close, // the box was closed with X
+    }
 }
 
 fn error_box(text: &str) {
@@ -309,12 +304,10 @@ pub fn first_run(version: &str) -> Next {
             Err(_) => Next::Run,
         };
     }
-    if chose_portable(&me) {
-        return Next::Run;
-    }
-    if !ask_install() {
-        remember_portable(&me);
-        return Next::Run;
+    match ask_install() {
+        Choice::Close => return Next::Exit,
+        Choice::OneTime => return Next::Run, // asked again next time
+        Choice::Install => {}
     }
     match install(&me, version, &p).and_then(|_| launch(&p.exe(), &["--installed-from", &me.to_string_lossy()])) {
         Ok(()) => Next::Exit,
@@ -501,9 +494,8 @@ pub fn uninstall_from_windows() {
             .set_level(rfd::MessageLevel::Warning)
             .set_description(
                 "Remove SkyStash from this PC? Your files stay safe in your Telegram account.\n\n\
-                 Yes = remove everything, also your sign-in on this PC.\n\
-                 No = remove the app but keep your sign-in, for when you install it again.\n\
-                 Cancel = don't uninstall.",
+                 Remove all = also forget your sign-in on this PC.\n\
+                 Keep sign-in = keep it, for when you install SkyStash again.",
             )
             .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Remove all".into(), "Keep sign-in".into(), "Cancel".into()))
             .show();
