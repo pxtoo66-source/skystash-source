@@ -982,7 +982,39 @@ fn rule_set(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Forgets links to Claude, Cursor and VS Code whose own settings no longer
+/// point at SkyStash (removed there, or by an uninstall), so Settings never
+/// shows a tool as linked when it is not.
+fn prune_stale(b: &Backend) {
+    let m = saved(b);
+    let url = format!("{}/mcp", base());
+    let all = grants(&m);
+    let keep: Vec<Value> = all
+        .iter()
+        .filter(|g| match TOOLS.iter().find(|t| g["name"] == t.grant) {
+            Some(t) => t.linked(&url),
+            None => true, // a tool SkyStash cannot check: keep it
+        })
+        .cloned()
+        .collect();
+    if keep.len() != all.len() {
+        let mut m = m;
+        m.insert("grants".into(), json!(keep));
+        save(b, m);
+    }
+}
+
+/// Uninstall: no tool is linked any more.
+pub fn forget_links(b: &Backend) {
+    let mut m = saved(b);
+    m.insert("grants".into(), json!([]));
+    m.insert("clients".into(), json!([]));
+    m.insert("on".into(), json!(false));
+    save(b, m);
+}
+
 pub fn info(b: &Backend) -> Value {
+    prune_stale(b);
     let mut i = raw_info(b);
     let url = i["url"].as_str().unwrap_or("").to_string();
     let linked = i["linked"].as_array().cloned().unwrap_or_default();

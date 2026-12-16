@@ -247,6 +247,9 @@ impl Backend {
             let version = self.ui.version();
             if self.vstr("seenVersion") != version {
                 self.vset(json!({ "seenVersion": version }));
+                if let Some(items) = whats_new(&version) {
+                    s.insert("news".into(), json!({ "version": version, "items": items }));
+                }
             }
             if me.is_null() {
                 if let Some(d) = self.drive() {
@@ -1322,6 +1325,9 @@ impl Backend {
             "app:info" => Ok(json!({ "installed": crate::install::is_installed_copy(), "version": self.ui.version() })),
             "app:uninstall" => {
                 let keep = a.first().and_then(|v| v.as_bool()).unwrap_or(true);
+                if keep {
+                    crate::mcp::forget_links(self);
+                }
                 crate::uninstalling();
                 crate::install::uninstall(keep)?;
                 crate::quit_soon();
@@ -1336,4 +1342,17 @@ impl Backend {
 #[allow(dead_code)]
 fn _unused() {
     let _ = telegram::channel_peer;
+}
+
+/// What changed in each version, shown once after the app updates.
+/// Add the newest version at the top. Keep each line short and plain.
+fn whats_new(version: &str) -> Option<Vec<&'static str>> {
+    Some(match version {
+        "0.4.2" => vec![
+            "We updated the update problem 😄",
+            "This version came to you by itself: SkyStash now updates on its own.",
+            "Settings shows an AI tool as linked only when it really is.",
+        ],
+        _ => return None,
+    })
 }
