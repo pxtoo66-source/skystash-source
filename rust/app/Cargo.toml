@@ -1,6 +1,6 @@
 [package]
 name = "skystash"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "SkyStash: your files in your own Telegram"
 
